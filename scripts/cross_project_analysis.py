@@ -120,13 +120,21 @@ def analyze_change_types(projects):
 
 def analyze_big_change_reasons(projects, top_n):
     reason_counts = {"versionUpdate": 0, "depAdded": 0, "depRemoved": 0,
-                     "clientCodeChange": 0, "mixed": 0}
+                     "clientCodeChange": 0}
+    combo_counts = defaultdict(int)
+    rc_counts = {k: 0 for k in ROOT_CAUSE_KEYS}
+    rc_combo_counts = defaultdict(int)
     all_big_changes = []
 
     for name, proj in projects.items():
         bc = proj.get("bigChanges")
         if not bc:
             continue
+
+        # Build attribution lookup for root cause annotation
+        attr_data = proj.get("attribution")
+        attr_index = _build_full_attr_index(attr_data) if attr_data else {}
+
         changes = bc.get("bigChanges", [])[:top_n]
         for change in changes:
             deps = change.get("dependencyDetails", [])
@@ -142,14 +150,34 @@ def analyze_big_change_reasons(projects, top_n):
                 elif ct == "changed":
                     types_seen.add("clientCodeChange")
 
-            if len(types_seen) > 1:
-                dominant = max(types_seen,
-                               key=lambda t: sum(1 for d in deps
-                                                 if _dep_type_matches(d, t)))
-                reason_counts[dominant] += 1
-                reason_counts["mixed"] += 1
-            elif len(types_seen) == 1:
-                reason_counts[next(iter(types_seen))] += 1
+            # Count each type independently (a commit with both
+            # versionUpdate and depAdded increments both)
+            for t in types_seen:
+                reason_counts[t] += 1
+
+            # Track the exact combination
+            combo_key = " + ".join(sorted(types_seen)) if types_seen else "unknown"
+            combo_counts[combo_key] += 1
+
+            # Collect all root causes present in this commit
+            sha_key = change.get("sha", "").lower()[:8]
+            root_causes_seen = set()
+            for d in deps:
+                dga = dep_ga(d.get("dep", ""))
+                entries = attr_index.get((sha_key, dga), [])
+                for entry in entries:
+                    rc = entry.get("rootCause")
+                    if rc:
+                        root_causes_seen.add(rc)
+
+            # Count each root cause independently
+            for rc in root_causes_seen:
+                rc_counts[rc] += 1
+
+            # Track exact root cause combination
+            rc_combo = (" + ".join(sorted(root_causes_seen))
+                        if root_causes_seen else "N/A")
+            rc_combo_counts[rc_combo] += 1
 
             all_big_changes.append({
                 "project": name,
@@ -159,26 +187,28 @@ def analyze_big_change_reasons(projects, top_n):
                 "totalApisDelta": change.get("summary", {}).get("totalApisDelta", 0),
                 "typesInvolved": sorted(types_seen),
                 "depsChanged": len(deps),
+                "rootCauses": sorted(root_causes_seen),
             })
 
-    total = sum(v for k, v in reason_counts.items() if k != "mixed")
+    total = len(all_big_changes)
     return {
         "reasonCounts": reason_counts,
+        "comboCounts": dict(sorted(combo_counts.items(),
+                                   key=lambda x: -x[1])),
+        "rootCauseCounts": rc_counts,
+        "rootCauseComboCounts": dict(sorted(rc_combo_counts.items(),
+                                            key=lambda x: -x[1])),
         "total": total,
         "percentages": {k: round(v / total * 100, 1) if total else 0
-                        for k, v in reason_counts.items() if k != "mixed"},
+                        for k, v in reason_counts.items()},
+        "rootCausePercentages": {k: round(v / total * 100, 1) if total else 0
+                                 for k, v in rc_counts.items()},
         "topNPerProject": top_n,
         "bigChanges": sorted(all_big_changes,
                              key=lambda x: (-abs(x["totalApisDelta"]),
                                             x["project"], x["sha"])),
     }
 
-
-def _dep_type_matches(dep, type_key):
-    ct = dep.get("changeType", "")
-    mapping = {"versionUpdate": "updated", "depAdded": "added",
-               "depRemoved": "removed", "clientCodeChange": "changed"}
-    return ct == mapping.get(type_key, "")
 
 
 # ---------------------------------------------------------------------------
@@ -248,6 +278,10 @@ def analyze_cve_api_coincidence(projects):
         if not cve_data:
             continue
 
+        # Build attribution lookup for this project
+        attr_data = proj.get("attribution")
+        full_attr_index = _build_full_attr_index(attr_data) if attr_data else {}
+
         for diff in cve_data.get("perCommit", []):
             if diff.get("isBaseline"):
                 continue
@@ -282,6 +316,11 @@ def analyze_cve_api_coincidence(projects):
                 cve_ids_res = [c.get("cveId", "") for c in
                                dd.get("cvesResolved", [])]
 
+                dep_key = dep_ga(dd.get("dep", ""))
+                sha_key = sha.lower()[:8]
+                root_cause = _resolve_root_cause(
+                    full_attr_index.get((sha_key, dep_key), []))
+
                 record = {
                     "project": name,
                     "sha": sha,
@@ -298,31 +337,32 @@ def analyze_cve_api_coincidence(projects):
                     "categoryDeltas": cat_deltas,
                     "hasSecurityKeyword": bool(
                         SECURITY_KEYWORDS.search(message)),
+                    "attributionRootCause": root_cause,
                 }
                 coincidences.append(record)
 
-                # Classify per category (count per dep-commit event, not per CVE)
+                # Classify per category (count per CVE, matching totals)
                 if n_intro:
                     summary["totalCveIntroductions"] += n_intro
                     for cat in CATEGORIES:
                         cd = cat_deltas.get(cat, 0)
                         if cd > 0:
-                            summary["cveIntroWithApiIncrease"][cat] += 1
+                            summary["cveIntroWithApiIncrease"][cat] += n_intro
                         elif cd < 0:
-                            summary["cveIntroWithApiDecrease"][cat] += 1
+                            summary["cveIntroWithApiDecrease"][cat] += n_intro
                         else:
-                            summary["cveIntroNoApiChange"][cat] += 1
+                            summary["cveIntroNoApiChange"][cat] += n_intro
 
                 if n_res:
                     summary["totalCveResolutions"] += n_res
                     for cat in CATEGORIES:
                         cd = cat_deltas.get(cat, 0)
                         if cd < 0:
-                            summary["cveResolvedWithApiDecrease"][cat] += 1
+                            summary["cveResolvedWithApiDecrease"][cat] += n_res
                         elif cd > 0:
-                            summary["cveResolvedWithApiIncrease"][cat] += 1
+                            summary["cveResolvedWithApiIncrease"][cat] += n_res
                         else:
-                            summary["cveResolvedNoApiChange"][cat] += 1
+                            summary["cveResolvedNoApiChange"][cat] += n_res
 
     return {"summary": summary, "details": coincidences}
 
@@ -847,7 +887,7 @@ def analyze_change_probability(projects):
 ROOT_CAUSE_KEYS = [
     "CLIENT_INITIATED", "CLIENT_INITIATED_INDIRECT",
     "DEP_INITIATED", "DEP_INITIATED_INDIRECT",
-    "INDIRECT_DEP_INITIATED",
+    "INDIRECT_DEP_INITIATED", "UNKNOWN_INITIATION",
 ]
 ROOT_CAUSE_LABELS = {
     "CLIENT_INITIATED": "Client Initiated",
@@ -855,6 +895,7 @@ ROOT_CAUSE_LABELS = {
     "DEP_INITIATED": "Dep Initiated",
     "DEP_INITIATED_INDIRECT": "Dep Initiated (Indirect)",
     "INDIRECT_DEP_INITIATED": "Indirect Dep Initiated",
+    "UNKNOWN_INITIATION": "Unknown Initiation",
 }
 ROOT_CAUSE_COLORS = {
     "CLIENT_INITIATED": "#2980b9",
@@ -862,6 +903,7 @@ ROOT_CAUSE_COLORS = {
     "DEP_INITIATED": "#c0392b",
     "DEP_INITIATED_INDIRECT": "#c0392b",
     "INDIRECT_DEP_INITIATED": "#6c4ab6",
+    "UNKNOWN_INITIATION": "#7f8c8d",
 }
 
 
@@ -911,12 +953,56 @@ def analyze_root_cause_totals(projects):
 # 9. CVE × root cause cross-tabulation
 # ---------------------------------------------------------------------------
 
+def _build_full_attr_index(attr_data):
+    """Build {(sha, depGa) → [attribution entries]} from attribution results.
+
+    Includes all root causes and expands matching via depCallerGavs.
+    Used by both CVE×root-cause analysis and CVE detail annotation.
+    """
+    attr_index = {}
+    for transition in attr_data.get("transitions", []):
+        sha = str(transition.get("currSha", "")).lower()[:8]
+        for change in transition.get("changes", []):
+            dep_ga_key = dep_ga(change.get("depGa", ""))
+            root_cause = change.get("rootCause", "")
+            if not root_cause:
+                continue
+            criticality = (0 if root_cause == "UNKNOWN_INITIATION"
+                       else int(change.get("criticality", 0) or 0))
+            attribution = {
+                "rootCause": root_cause,
+                "sensitiveApi": change.get("sensitiveApi", ""),
+                "criticality": criticality,
+                "apiOwnerDep": dep_ga_key,
+                "direction": change.get("direction", ""),
+            }
+            related_gas = {dep_ga_key}
+            related_gas.update(
+                dep_ga(gav) for gav in change.get("depCallerGavs", []) if gav)
+            for related_ga in related_gas:
+                attr_index.setdefault((sha, related_ga), []).append(attribution)
+    return attr_index
+
+
+def _resolve_root_cause(attr_entries):
+    """Pick the dominant root cause from a list of attribution entries.
+
+    Uses highest criticality to break ties (matches analyze_cve_root_cause).
+    """
+    if not attr_entries:
+        return None
+    best = max(attr_entries, key=lambda a: a.get("criticality", 0))
+    return best.get("rootCause")
+
+
 def analyze_cve_root_cause(projects):
     cross_tab = {
         "introduced": {k: 0 for k in ROOT_CAUSE_KEYS},
-        "resolved": {k: 0 for k in ROOT_CAUSE_KEYS},
     }
     critical_incidents = []
+    dependency_initiated_causes = {
+        "DEP_INITIATED", "DEP_INITIATED_INDIRECT", "INDIRECT_DEP_INITIATED",
+    }
 
     for name, proj in projects.items():
         cve_data = proj.get("cveTracking")
@@ -924,37 +1010,29 @@ def analyze_cve_root_cause(projects):
         if not cve_data or not attr_data:
             continue
 
-        # Build a lookup: (sha, depGa) → list of root causes from attribution
+        full_index = _build_full_attr_index(attr_data)
+        # Filter to dep-initiated ADDED changes only for this analysis
         attr_index = {}
-        for transition in attr_data.get("transitions", []):
-            sha = transition.get("currSha", "")
-            for change in transition.get("changes", []):
-                dep_ga = change.get("depGa", "")
-                root_cause = change.get("rootCause", "")
-                direction = change.get("direction", "")
-                key = (sha, dep_ga)
-                if key not in attr_index:
-                    attr_index[key] = []
-                attr_index[key].append({
-                    "rootCause": root_cause,
-                    "direction": direction,
-                    "sensitiveApi": change.get("sensitiveApi", ""),
-                    "criticality": change.get("criticality", 0),
-                })
+        for key, entries in full_index.items():
+            filtered = [e for e in entries
+                        if e.get("direction") == "ADDED"
+                        and e.get("criticality", 0) > 2
+                        and e.get("rootCause") in dependency_initiated_causes]
+            if filtered:
+                attr_index[key] = filtered
 
         # Match CVE events to attribution data
         for diff in cve_data.get("perCommit", []):
             if diff.get("isBaseline"):
                 continue
-            sha = diff.get("sha", "")
+            sha = str(diff.get("sha", "")).lower()[:8]
             date = diff.get("date", "")
             message = diff.get("message", "")
 
             for dd in diff.get("depDetails", []):
-                dep = dd.get("dep", "")
-                n_intro = len(dd.get("cvesIntroduced", []))
-                n_res = len(dd.get("cvesResolved", []))
-                if not n_intro and not n_res:
+                dep = dep_ga(dd.get("dep", ""))
+                introduced_cves = dd.get("cvesIntroduced", [])
+                if not introduced_cves:
                     continue
 
                 # Find matching attribution entries
@@ -968,27 +1046,23 @@ def analyze_cve_root_cause(projects):
                 if root_cause not in ROOT_CAUSE_KEYS:
                     continue
 
-                if n_intro:
-                    cross_tab["introduced"][root_cause] += n_intro
-                    # Track critical incidents (dep/indirect dep initiated)
-                    if root_cause in ("DEP_INITIATED", "DEP_INITIATED_INDIRECT",
-                                      "INDIRECT_DEP_INITIATED"):
-                        cve_ids = [c.get("cveId", "")
-                                   for c in dd.get("cvesIntroduced", [])]
-                        critical_incidents.append({
-                            "project": name,
-                            "sha": sha,
-                            "date": date,
-                            "message": message[:80],
-                            "dep": dep,
-                            "rootCause": root_cause,
-                            "cvesIntroduced": cve_ids,
-                            "versionBefore": dd.get("versionBefore", ""),
-                            "versionAfter": dd.get("versionAfter", ""),
-                        })
-
-                if n_res:
-                    cross_tab["resolved"][root_cause] += n_res
+                cross_tab["introduced"][root_cause] += len(introduced_cves)
+                cve_ids = [c.get("cveId", "") for c in introduced_cves]
+                critical_incidents.append({
+                    "project": name,
+                    "sha": diff.get("sha", ""),
+                    "date": date,
+                    "message": message[:80],
+                    "dep": dep,
+                    "rootCause": root_cause,
+                    "apiOwnerDeps": sorted({
+                        entry.get("apiOwnerDep", dep) for entry in attr_entries
+                        if entry.get("rootCause") == root_cause
+                    }),
+                    "cvesIntroduced": cve_ids,
+                    "versionBefore": dd.get("versionBefore", ""),
+                    "versionAfter": dd.get("versionAfter", ""),
+                })
 
     return {
         "crossTab": cross_tab,
@@ -1160,21 +1234,18 @@ def _build_cve_root_cause_html(cve_rc):
     for k in ROOT_CAUSE_KEYS:
         col = ROOT_CAUSE_COLORS.get(k, "#666")
         intro = ct.get("introduced", {}).get(k, 0)
-        resolved = ct.get("resolved", {}).get(k, 0)
         ct_rows += (
             f"<tr><td style='color:{col};font-weight:600'>"
             f"{ROOT_CAUSE_LABELS.get(k, k)}</td>"
-            f"<td style='color:var(--red)'>{intro}</td>"
-            f"<td style='color:var(--green)'>{resolved}</td></tr>")
+            f"<td style='color:var(--red)'>{intro}</td></tr>")
 
     total_intro = sum(ct.get("introduced", {}).values())
-    total_res = sum(ct.get("resolved", {}).values())
-
     # Critical incidents table
     incident_rows = ""
     for idx, inc in enumerate(incidents, 1):
         cves = ", ".join(inc.get("cvesIntroduced", []))
         rc_label = ROOT_CAUSE_LABELS.get(inc.get("rootCause", ""), "?")
+        api_owners = ", ".join(inc.get("apiOwnerDeps", []))
         incident_rows += (
             f"<tr><td>{idx}</td>"
             f"<td class='mono'>{_esc(inc.get('project', ''))}</td>"
@@ -1184,22 +1255,23 @@ def _build_cve_root_cause_html(cve_rc):
             f"<td style='font-size:0.78rem'>"
             f"{_esc(inc.get('versionBefore', ''))} &rarr; "
             f"{_esc(inc.get('versionAfter', ''))}</td>"
+            f"<td class='mono'>{_esc(api_owners)}</td>"
             f"<td style='color:var(--red)'>{_esc(cves)}</td>"
             f"<td>{_esc(rc_label)}</td>"
             f"<td style='font-size:0.78rem'>{_esc(inc.get('message', ''))}</td></tr>")
 
     return f"""<div class="section" id="cve-root-cause">
-    <h2>8. CVE &times; Root Cause Cross-Tabulation</h2>
+    <h2>8. CVE Introductions &times; Root Cause</h2>
     <p class="note">
-        When a CVE is introduced or resolved, what was the root cause of the
-        corresponding sensitive API change? This highlights silent dep-initiated
-        changes that also introduce vulnerabilities.
+        CVE introductions are joined to dependency-initiated sensitive API additions
+        by commit and either the API-owning dependency or the recorded dep caller.
+        For caller matches, the cause shown is the highest-scoring matching API addition;
+        "Theo API owner(s)" identifies the dependency under which Theo reported it.
     </p>
     <table style="max-width:500px">
-        <thead><tr><th>Root Cause</th><th>CVEs Introduced</th><th>CVEs Resolved</th></tr></thead>
+        <thead><tr><th>Root Cause</th><th>CVEs Introduced</th></tr></thead>
         <tbody>{ct_rows}
-        <tr style="font-weight:700"><td>Total</td>
-            <td>{total_intro}</td><td>{total_res}</td></tr>
+        <tr style="font-weight:700"><td>Total</td><td>{total_intro}</td></tr>
         </tbody>
     </table>
 
@@ -1211,7 +1283,8 @@ def _build_cve_root_cause_html(cve_rc):
     </p>
     {"<div style='overflow-x:auto'><table><thead><tr>"
      "<th>#</th><th>Project</th><th>SHA</th><th>Date</th><th>Dep</th>"
-     "<th>Version</th><th>CVEs</th><th>Root Cause</th><th>Message</th>"
+    "<th>Version</th><th>Theo API owner(s)</th><th>CVEs</th>"
+    "<th>Root Cause</th><th>Message</th>"
      "</tr></thead><tbody>" + incident_rows + "</tbody></table></div>"
      if incidents else "<p>No dep-initiated CVE introductions found.</p>"}
 </div>"""
@@ -1248,7 +1321,8 @@ def generate_summary_html(report):
                          f"<td>{p.get('client_code_change', 0)}</td>"
                          f"<td><b>{total}</b></td></tr>")
 
-    # Big change reasons
+    # Big change reasons — per-type counts (a commit with multiple types
+    # increments each, so these don't sum to the total number of commits)
     bcr_rows = ""
     for reason, label in [("versionUpdate", "Version Update"),
                            ("depAdded", "Dep Added"),
@@ -1257,6 +1331,31 @@ def generate_summary_html(report):
         bcr_rows += (f"<tr><td>{label}</td>"
                      f"<td>{bcr['reasonCounts'].get(reason, 0)}</td>"
                      f"<td>{bcr['percentages'].get(reason, 0)}%</td></tr>")
+
+    # Combination breakdown
+    combo_rows = ""
+    for combo, count in bcr.get("comboCounts", {}).items():
+        pct = round(count / bcr["total"] * 100, 1) if bcr["total"] else 0
+        combo_rows += (f"<tr><td>{_esc(combo)}</td>"
+                       f"<td>{count}</td><td>{pct}%</td></tr>")
+
+    # Root cause per-type counts
+    bcr_rc_rows = ""
+    for k in ROOT_CAUSE_KEYS:
+        col = ROOT_CAUSE_COLORS.get(k, "#666")
+        count = bcr.get("rootCauseCounts", {}).get(k, 0)
+        pct = bcr.get("rootCausePercentages", {}).get(k, 0)
+        bcr_rc_rows += (
+            f"<tr><td style='color:{col};font-weight:600'>"
+            f"{ROOT_CAUSE_LABELS.get(k, k)}</td>"
+            f"<td>{count}</td><td>{pct}%</td></tr>")
+
+    # Root cause combination breakdown
+    rc_combo_rows = ""
+    for combo, count in bcr.get("rootCauseComboCounts", {}).items():
+        pct = round(count / bcr["total"] * 100, 1) if bcr["total"] else 0
+        rc_combo_rows += (f"<tr><td>{_esc(combo)}</td>"
+                          f"<td>{count}</td><td>{pct}%</td></tr>")
 
     # Volatile deps table
     vol_rows = ""
@@ -1428,13 +1527,33 @@ th {{ background: var(--bg); font-weight: 600; position: sticky; top: 0; }}
 <div class="section" id="big-changes">
     <h2>2. Top Reasons for Big Changes (top {bcr['topNPerProject']} per project)</h2>
     <p class="note">What type of dependency change most often causes the biggest
-    sensitive API reachability swings?</p>
-    <table>
-        <thead><tr><th>Reason</th><th>Count</th><th>%</th></tr></thead>
-        <tbody>{bcr_rows}
-        <tr><td><i>Mixed (multiple types in one commit)</i></td>
-            <td>{bcr['reasonCounts'].get('mixed', 0)}</td><td>—</td></tr>
-        </tbody>
+    sensitive API reachability swings? Per-type counts: a commit involving
+    multiple types increments each (so rows don't sum to the total).</p>
+    <table style="max-width:500px">
+        <thead><tr><th>Change Type</th><th>Commits</th><th>% of {bcr['total']}</th></tr></thead>
+        <tbody>{bcr_rows}</tbody>
+    </table>
+
+    <h3 style="margin-top:16px">Exact Change Type Combinations</h3>
+    <p class="note">Each commit counted once under its exact combination of change types.</p>
+    <table style="max-width:500px">
+        <thead><tr><th>Combination</th><th>Count</th><th>%</th></tr></thead>
+        <tbody>{combo_rows}</tbody>
+    </table>
+
+    <h3 style="margin-top:24px">Root Cause Attribution</h3>
+    <p class="note">Which root causes appear in big-change commits? Per-type counts:
+    a commit with multiple root causes increments each.</p>
+    <table style="max-width:500px">
+        <thead><tr><th>Root Cause</th><th>Commits</th><th>% of {bcr['total']}</th></tr></thead>
+        <tbody>{bcr_rc_rows}</tbody>
+    </table>
+
+    <h3 style="margin-top:16px">Exact Root Cause Combinations</h3>
+    <p class="note">Each commit counted once under its exact combination of root causes.</p>
+    <table style="max-width:500px">
+        <thead><tr><th>Combination</th><th>Count</th><th>%</th></tr></thead>
+        <tbody>{rc_combo_rows}</tbody>
     </table>
 </div>
 
@@ -1513,6 +1632,63 @@ th {{ background: var(--bg); font-weight: 600; position: sticky; top: 0; }}
 </html>"""
 
 
+def _root_cause_badge_html(rc):
+    if not rc:
+        return ""
+    css = rc.lower().replace("_", "-")
+    label = rc.replace("_", " ").title()
+    return f"<span class='root-cause {css}'>{_esc(label)}</span>"
+
+
+def _build_cve_attribution_summary(details):
+    """Build an HTML summary table of CVE events by attribution root cause."""
+    intro_by_rc = defaultdict(int)
+    resolved_by_rc = defaultdict(int)
+    for r in details:
+        rc = r.get("attributionRootCause") or "N/A"
+        if r["cvesIntroduced"]:
+            intro_by_rc[rc] += len(r["cvesIntroduced"])
+        if r["cvesResolved"]:
+            resolved_by_rc[rc] += len(r["cvesResolved"])
+
+    all_rcs = sorted(set(list(intro_by_rc.keys()) + list(resolved_by_rc.keys())),
+                     key=lambda x: (x == "N/A", x or ""))
+    if not all_rcs:
+        return ""
+
+    attr_rows = ""
+    total_intro = 0
+    total_res = 0
+    for rc in all_rcs:
+        ni = intro_by_rc.get(rc, 0)
+        nr = resolved_by_rc.get(rc, 0)
+        total_intro += ni
+        total_res += nr
+        label = rc if rc else "N/A"
+        rc_css = label.lower().replace("_", "-") if label != "N/A" else "n-a"
+        attr_rows += (
+            f"<tr><td><span class='root-cause {rc_css}'>{_esc(label)}</span></td>"
+            f"<td style='color:var(--red)'>{ni or ''}</td>"
+            f"<td style='color:var(--green)'>{nr or ''}</td>"
+            f"<td><b>{ni + nr}</b></td></tr>\n")
+    attr_rows += (
+        f"<tr style='font-weight:700'><td>Total</td>"
+        f"<td>{total_intro}</td><td>{total_res}</td>"
+        f"<td>{total_intro + total_res}</td></tr>")
+
+    return f"""
+<h2 style="margin-top:24px">CVE Events by Attribution Root Cause</h2>
+<p class="note">
+    Which root cause drove the dependency change that introduced or resolved each CVE?
+    Root cause is the dominant attribution for API changes on that dependency at that commit.
+    "N/A" means no matching API-change attribution was found.
+</p>
+<table class="summary-table">
+    <thead><tr><th>Root Cause</th><th>CVEs Introduced</th><th>CVEs Resolved</th><th>Total</th></tr></thead>
+    <tbody>{attr_rows}</tbody>
+</table>"""
+
+
 def generate_cve_details_html(cve_api, meta, cve_sig=None):
     if cve_sig is None:
         cve_sig = {}
@@ -1548,6 +1724,8 @@ def generate_cve_details_html(cve_api, meta, cve_sig=None):
         cat_str = ", ".join(cat_parts) if cat_parts else "—"
 
         kw_cls = "style='background:var(--badge-add)'" if r["hasSecurityKeyword"] else ""
+        rc = r.get("attributionRootCause")
+        rc_badge = _root_cause_badge_html(rc) if rc else ""
         rows += (
             f"<tr {kw_cls}>"
             f"<td style='text-align:right'>{idx}</td>"
@@ -1564,6 +1742,7 @@ def generate_cve_details_html(cve_api, meta, cve_sig=None):
             f"<td>{r['apisBefore']}</td><td>{r['apisAfter']}</td>"
             f"<td>{r['apisDelta']}</td>"
             f"<td style='font-size:0.78rem'>{cat_str}</td>"
+            f"<td>{rc_badge}</td>"
             f"<td>{_esc(r['message'])}</td>"
             f"<td>{'Yes' if r['hasSecurityKeyword'] else ''}</td>"
             f"</tr>")
@@ -1634,6 +1813,27 @@ th, td {{ border: 1px solid var(--border); padding: 4px 8px; text-align: left; }
 th {{ background: var(--bg); font-weight: 600; position: sticky; top: 0; }}
 .mono {{ font-family: monospace; font-size: 0.78rem; }}
 .note {{ font-size: 0.82rem; color: var(--muted); margin-bottom: 12px; font-style: italic; }}
+.root-cause {{ display: inline-block; padding: 2px 8px; border-radius: 4px;
+    font-size: 0.75rem; font-weight: 600; letter-spacing: 0.02em; }}
+.root-cause.client-initiated {{ background: #eff6ff; color: #2563eb; }}
+.root-cause.client-initiated-indirect {{ background: #f5f3ff; color: #7c3aed; }}
+.root-cause.dep-initiated {{ background: #fffbeb; color: #d97706; }}
+.root-cause.dep-initiated-indirect {{ background: #fffbeb; color: #d97706; }}
+.root-cause.indirect-dep-initiated {{ background: #fef2f2; color: #dc2626; }}
+.root-cause.unknown-initiation {{ background: #f3f4f6; color: #4b5563; }}
+.root-cause.n-a {{ background: #f3f4f6; color: #9ca3af; }}
+@media (prefers-color-scheme: dark) {{
+    :root:not([data-theme="light"]) .root-cause.client-initiated {{ background: #1e3a5f; color: #93c5fd; }}
+    :root:not([data-theme="light"]) .root-cause.client-initiated-indirect {{ background: #2e1065; color: #c4b5fd; }}
+    :root:not([data-theme="light"]) .root-cause.dep-initiated {{ background: #451a03; color: #fcd34d; }}
+    :root:not([data-theme="light"]) .root-cause.dep-initiated-indirect {{ background: #451a03; color: #fcd34d; }}
+    :root:not([data-theme="light"]) .root-cause.indirect-dep-initiated {{ background: #450a0a; color: #fca5a5; }}
+    :root:not([data-theme="light"]) .root-cause.unknown-initiation {{ background: #374151; color: #d1d5db; }}
+}}
+.summary-table {{ max-width: 700px; margin: 12px 0 24px; }}
+.summary-table th {{ text-align: left; }}
+.summary-table td {{ text-align: right; }}
+.summary-table td:first-child {{ text-align: left; }}
 </style>
 </head>
 <body>
@@ -1718,6 +1918,8 @@ th {{ background: var(--bg); font-weight: 600; position: sticky; top: 0; }}
 </p>
 <pre style="background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:16px;font-size:0.82rem;overflow-x:auto;white-space:pre-wrap;margin-bottom:24px">{sig_calc_intro}\n{sig_calc_res}</pre>
 
+{_build_cve_attribution_summary(details)}
+
 <h2>All CVE Change Events</h2>
 <div style="overflow-x:auto">
 <table>
@@ -1725,7 +1927,7 @@ th {{ background: var(--bg); font-weight: 600; position: sticky; top: 0; }}
         <th>#</th><th>Project</th><th>SHA</th><th>Date</th><th>Dependency</th>
         <th>Version</th><th>CVEs +</th><th>CVEs -</th>
         <th>APIs Before</th><th>APIs After</th><th>API Δ</th>
-        <th>Category Δ</th><th>Message</th><th>Sec Keyword?</th>
+        <th>Category Δ</th><th>Root Cause</th><th>Message</th><th>Sec Keyword?</th>
     </tr></thead>
     <tbody>{rows}</tbody>
 </table>

@@ -394,20 +394,40 @@ def build_commit_cve_states(timeline, osv_cache, snap_dep_cats=None):
     states = []
     for entry in timeline:
         reach = entry.get("reachability", {})
-        cve_set = {}  # cve_id -> {cve_info + dep}
+        cve_set = {}  # (cve_id, dep_ga) -> {cve_info + dep}
         dep_detail_all = {}
+        cve_dep_detail_all = {}
+        caller_api_pairs = set()
 
         for _mod, mod_data in reach.items():
             for dep_key, api_count in mod_data.get("depsDetail", {}).items():
                 dep_detail_all[dep_key] = api_count
-                for cve in osv_cache.get(dep_key, []):
-                    cid = cve["cveId"]
-                    if cid not in cve_set:
-                        cve_set[cid] = {
-                            **cve,
-                            "dep": dep_key,
-                            "depApis": api_count,
-                        }
+                cve_dep_detail_all[dep_key] = api_count
+
+            # The reachable snapshot is grouped by the dependency directly
+            # called by the client. Include the last third-party caller GAVs
+            # as additional CVE-query targets for indirect paths.
+            for relation in mod_data.get("apiDepCallers", []):
+                caller_gav = relation.get("depCallerGav")
+                if caller_gav:
+                    caller_api_pairs.add((caller_gav,
+                                          relation.get("dep", ""),
+                                          relation.get("sensitiveApi", "")))
+
+        for caller_gav, _owner, _api in caller_api_pairs:
+            cve_dep_detail_all[caller_gav] = (
+                cve_dep_detail_all.get(caller_gav, 0) + 1)
+
+        for dep_key, api_count in cve_dep_detail_all.items():
+            for cve in osv_cache.get(dep_key, []):
+                cid = cve["cveId"]
+                occurrence = (cid, dep_ga(dep_key))
+                if occurrence not in cve_set:
+                    cve_set[occurrence] = {
+                        **cve,
+                        "dep": dep_key,
+                        "depApis": cve_dep_detail_all.get(dep_key, 0),
+                    }
 
         sha = entry.get("sha", "")
         cat_totals = {}
@@ -420,6 +440,7 @@ def build_commit_cve_states(timeline, osv_cache, snap_dep_cats=None):
             "message": entry.get("message", ""),
             "cves": cve_set,
             "depsDetail": dep_detail_all,
+            "cveDepsDetail": cve_dep_detail_all,
             "depCats": snap_dep_cats.get(sha, {}),
             "categoryTotals": cat_totals,
         })
@@ -479,8 +500,9 @@ def compute_cve_diffs(states, timeline=None):
             diffs.append({
                 "sha": cur["sha"], "date": cur["date"], "message": cur["message"],
                 "introduced": [], "resolved": [],
-                "totalCves": len(cur["cves"]),
-                "netChange": 0,
+                "totalUniqueCves": len({cve["cveId"] for cve in cur["cves"].values()}),
+                "depScopedIntroduced": 0,
+                "depScopedResolved": 0,
                 "isBaseline": True,
                 "baselineCves": list(cur["cves"].values()),
             })
@@ -493,17 +515,20 @@ def compute_cve_diffs(states, timeline=None):
         introduced_ids = cur_cve_ids - prev_cve_ids
         resolved_ids = prev_cve_ids - cur_cve_ids
 
+        prev_cve_deps = prev.get("cveDepsDetail", prev["depsDetail"])
+        cur_cve_deps = cur.get("cveDepsDetail", cur["depsDetail"])
+
         introduced = []
         for cid in sorted(introduced_ids):
             info = cur["cves"][cid]
-            method = classify_introduction(info["dep"], prev["depsDetail"])
-            dep_apis_before = prev["depsDetail"].get(info["dep"], 0)
+            method = classify_introduction(info["dep"], prev_cve_deps)
+            dep_apis_before = prev_cve_deps.get(info["dep"], 0)
             prev_dep_for_ga = None
             if method == "depUpdated":
-                for d in prev["depsDetail"]:
+                for d in prev_cve_deps:
                     if dep_ga(d) == dep_ga(info["dep"]):
                         prev_dep_for_ga = d
-                        dep_apis_before = prev["depsDetail"][d]
+                        dep_apis_before = prev_cve_deps[d]
                         break
 
             introduced.append({
@@ -520,8 +545,10 @@ def compute_cve_diffs(states, timeline=None):
         for cid in sorted(resolved_ids):
             info = prev["cves"][cid]
             method, new_dep = classify_resolution(
-                info["dep"], cur["depsDetail"], prev["depsDetail"])
-            dep_apis_after = cur["depsDetail"].get(new_dep, 0) if new_dep else 0
+                info["dep"],
+                cur.get("cveDepsDetail", cur["depsDetail"]),
+                prev.get("cveDepsDetail", prev["depsDetail"]))
+            dep_apis_after = cur_cve_deps.get(new_dep, 0) if new_dep else 0
 
             resolved.append({
                 **{k: info[k] for k in ["cveId", "id", "severity", "summary",
@@ -592,8 +619,9 @@ def compute_cve_diffs(states, timeline=None):
                 "sha": cur["sha"], "date": cur["date"], "message": cur["message"],
                 "introduced": sorted(introduced, key=lambda x: x["cveId"]),
                 "resolved": sorted(resolved, key=lambda x: x["cveId"]),
-                "totalCves": len(cur["cves"]),
-                "netChange": len(introduced) - len(resolved),
+                "totalUniqueCves": len({cve["cveId"] for cve in cur["cves"].values()}),
+                "depScopedIntroduced": len(introduced),
+                "depScopedResolved": len(resolved),
                 "isBaseline": False,
                 "depDetails": dep_details,
                 "categoryBefore": cat_before,
@@ -609,7 +637,8 @@ def build_lifecycles(states):
     lifecycles = {}
 
     for i, state in enumerate(states):
-        for cid, info in state["cves"].items():
+        for info in state["cves"].values():
+            cid = info["cveId"]
             if cid not in lifecycles:
                 lifecycles[cid] = {
                     "cveId": info["cveId"],
@@ -640,18 +669,26 @@ def build_lifecycles(states):
             resolved_state = states[last_idx + 1]
             lc["resolvedAt"] = {"sha": resolved_state["sha"],
                                 "date": resolved_state["date"]}
-            prev_deps = states[last_idx]["depsDetail"]
-            cur_deps = resolved_state["depsDetail"]
-            dep_key = None
+            prev_deps = states[last_idx].get(
+                "cveDepsDetail", states[last_idx]["depsDetail"])
+            cur_deps = resolved_state.get(
+                "cveDepsDetail", resolved_state["depsDetail"])
+            resolution_methods = set()
+            updated_to = None
             for d in prev_deps:
                 if dep_ga(d) in lc["affectedDeps"]:
-                    dep_key = d
-                    break
-            if dep_key:
-                method, new_dep = classify_resolution(dep_key, cur_deps, prev_deps)
-                lc["resolutionMethod"] = method
-                if new_dep:
-                    lc["updatedTo"] = new_dep
+                    method, new_dep = classify_resolution(d, cur_deps, prev_deps)
+                    resolution_methods.add(method)
+                    if new_dep:
+                        updated_to = new_dep
+            if resolution_methods:
+                resolution_methods.discard("unknown")
+                if resolution_methods:
+                    lc["resolutionMethod"] = " + ".join(sorted(resolution_methods))
+                else:
+                    lc["resolutionMethod"] = "unknown"
+                if updated_to:
+                    lc["updatedTo"] = updated_to
 
         first_date = lc["firstSeen"]["date"]
         last_date = lc["lastSeen"]["date"]
@@ -683,7 +720,8 @@ def build_per_dep_summary(states, osv_cache):
 
     for state in states:
         seen_gas = set()
-        for dep_key, api_count in state["depsDetail"].items():
+        cve_deps = state.get("cveDepsDetail", state["depsDetail"])
+        for dep_key in cve_deps:
             ga = dep_ga(dep_key)
             ver = dep_version(dep_key)
             info = dep_info[ga]
@@ -694,13 +732,15 @@ def build_per_dep_summary(states, osv_cache):
             if ga not in seen_gas:
                 info["sensitiveApiTrend"].append({
                     "sha": state["sha"], "date": state["date"],
-                    "version": ver, "apis": api_count,
+                    "version": ver,
+                    "apis": state["depsDetail"].get(dep_key, 0),
                 })
                 seen_gas.add(ga)
 
-    last_state = states[-1] if states else {"depsDetail": {}}
+    last_state = states[-1] if states else {"cveDepsDetail": {}}
     last_gas = {}
-    for dep_key in last_state["depsDetail"]:
+    for dep_key in last_state.get(
+            "cveDepsDetail", last_state.get("depsDetail", {})):
         ga = dep_ga(dep_key)
         last_gas[ga] = dep_key
 
@@ -732,7 +772,9 @@ def build_category_correlation(states, osv_cache):
 
     seen = set()
     for state in states:
-        for dep_key, api_count in state["depsDetail"].items():
+        cve_deps = state.get("cveDepsDetail", state["depsDetail"])
+        for dep_key in cve_deps:
+            api_count = state["depsDetail"].get(dep_key, 0)
             for cve in osv_cache.get(dep_key, []):
                 pair = (cve["cveId"], dep_key)
                 if pair in seen:
@@ -781,6 +823,17 @@ def build_summary(diffs, lifecycles):
         for intro in diff.get("introduced", []):
             intro_methods[intro.get("introductionMethod", "unknown")] += 1
 
+    # CVE introduction/resolution by attribution root cause
+    root_cause_intro = defaultdict(int)
+    root_cause_resolved = defaultdict(int)
+    for diff in diffs:
+        for intro in diff.get("introduced", []):
+            rc = intro.get("attributionRootCause") or "N/A"
+            root_cause_intro[rc] += 1
+        for res in diff.get("resolved", []):
+            rc = res.get("attributionRootCause") or "N/A"
+            root_cause_resolved[rc] += 1
+
     return {
         "totalUniqueCves": len(all_cves),
         "currentlyOpen": len(open_cves),
@@ -789,7 +842,63 @@ def build_summary(diffs, lifecycles):
         "resolvedBySeverity": dict(resolved_sev),
         "resolutionMethods": dict(res_methods),
         "introductionMethods": dict(intro_methods),
+        "cveIntroByAttribution": dict(root_cause_intro),
+        "cveResolvedByAttribution": dict(root_cause_resolved),
     }
+
+
+def load_attribution_lookup(attribution_path):
+    """Build {(sha, depGa) → [attribution entries]} from attribution_results.json.
+
+    Includes all root causes and expands matching via depCallerGavs,
+    consistent with cross_project_analysis.py's matching logic.
+    """
+    try:
+        with open(attribution_path) as f:
+            attr = json.load(f)
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+    index = {}
+    for transition in attr.get("transitions", []):
+        sha = str(transition.get("currSha", "")).lower()[:8]
+        for change in transition.get("changes", []):
+            ga = change.get("depGa", "")
+            rc = change.get("rootCause", "")
+            if not ga or not rc:
+                continue
+            criticality = int(change.get("criticality", 0) or 0)
+            if rc == "UNKNOWN_INITIATION":
+                criticality = 0
+            entry = {"rootCause": rc, "criticality": criticality}
+            related_gas = {ga}
+            related_gas.update(
+                dep_ga(gav) for gav in change.get("depCallerGavs", []) if gav)
+            for related_ga in related_gas:
+                index.setdefault((sha, related_ga), []).append(entry)
+    return index
+
+
+def _resolve_root_cause(attr_entries):
+    """Pick the root cause from a list of attribution entries (highest criticality)."""
+    if not attr_entries:
+        return None
+    best = max(attr_entries, key=lambda a: a.get("criticality", 0))
+    return best.get("rootCause")
+
+
+def annotate_cve_diffs_with_attribution(diffs, attr_index):
+    """Add attributionRootCause to each CVE introduction/resolution event."""
+    for diff in diffs:
+        sha = str(diff.get("sha", "")).lower()[:8]
+        for intro in diff.get("introduced", []):
+            ga = dep_ga(intro["dep"])
+            intro["attributionRootCause"] = _resolve_root_cause(
+                attr_index.get((sha, ga), []))
+        for res in diff.get("resolved", []):
+            ga = dep_ga(res["dep"])
+            res["attributionRootCause"] = _resolve_root_cause(
+                attr_index.get((sha, ga), []))
 
 
 # ---------------------------------------------------------------------------
@@ -836,6 +945,41 @@ def generate_html(report):
         </div>
     </div>"""
 
+    # Attribution root cause × CVE table
+    intro_by_rc = summary.get("cveIntroByAttribution", {})
+    resolved_by_rc = summary.get("cveResolvedByAttribution", {})
+    all_rcs = sorted(set(list(intro_by_rc.keys()) + list(resolved_by_rc.keys())),
+                     key=lambda x: (x == "N/A", x or ""))
+    if all_rcs:
+        attr_rows = ""
+        total_intro_attr = 0
+        total_res_attr = 0
+        for rc in all_rcs:
+            ni = intro_by_rc.get(rc, 0)
+            nr = resolved_by_rc.get(rc, 0)
+            total_intro_attr += ni
+            total_res_attr += nr
+            label = rc if rc else "N/A"
+            rc_css = (label.lower().replace("_", "-")
+                      if label != "N/A" else "n-a")
+            attr_rows += (
+                f"<tr><td><span class='root-cause {rc_css}'>{_esc(label)}</span></td>"
+                f"<td style='color:var(--red)'>{ni or ''}</td>"
+                f"<td style='color:var(--green)'>{nr or ''}</td>"
+                f"<td><b>{ni + nr}</b></td></tr>\n")
+        attr_rows += (
+            f"<tr style='font-weight:700'><td>Total</td>"
+            f"<td>{total_intro_attr}</td><td>{total_res_attr}</td>"
+            f"<td>{total_intro_attr + total_res_attr}</td></tr>")
+        cards += f"""
+    <h2>CVE Events by Attribution Root Cause</h2>
+    <p class="meta">Which root cause drove the dependency change that introduced or resolved each CVE?
+    "N/A" means no matching API-change attribution was found for that dep at that commit.</p>
+    <table class="summary-table">
+        <thead><tr><th>Root Cause</th><th>CVEs Introduced</th><th>CVEs Resolved</th><th>Total</th></tr></thead>
+        <tbody>{attr_rows}</tbody>
+    </table>"""
+
     # Per-commit table
     commit_rows = []
     for diff in diffs:
@@ -847,7 +991,7 @@ def generate_html(report):
                     f"<td>{_esc(diff['date'])}</td>"
                     f"<td>{_esc(diff['message'][:60])}</td>"
                     f"<td>—</td><td>—</td>"
-                    f"<td>{diff['totalCves']}</td>"
+                    f"<td>{diff['totalUniqueCves']}</td>"
                     f"<td><span class='badge badge-baseline'>{n_baseline} at baseline</span></td></tr>")
             continue
 
@@ -871,9 +1015,6 @@ def generate_html(report):
         if n_res > 5:
             res_badges.append(f"<span class='badge'>-{n_res - 5} more</span>")
 
-        net_cls = "delta-up" if diff["netChange"] > 0 else "delta-down" if diff["netChange"] < 0 else ""
-        net_sign = f"+{diff['netChange']}" if diff["netChange"] > 0 else str(diff["netChange"])
-
         commit_rows.append(
             f"<tr class='clickable' onclick='toggleCommit(this)'>"
             f"<td class='mono'>{_esc(diff['sha'])}</td>"
@@ -881,7 +1022,7 @@ def generate_html(report):
             f"<td>{_esc(diff['message'][:60])}</td>"
             f"<td style='color:var(--red)'>{'+' + str(n_intro) if n_intro else ''}</td>"
             f"<td style='color:var(--green)'>{'-' + str(n_res) if n_res else ''}</td>"
-            f"<td class='{net_cls}'>{net_sign}</td>"
+            f"<td>{diff['totalUniqueCves']}</td>"
             f"<td>{' '.join(intro_badges)} {' '.join(res_badges)}</td></tr>"
             f"<tr class='expand-row'><td colspan='7' class='expand-cell'>"
             f"{_commit_detail_html(diff)}</td></tr>")
@@ -1227,6 +1368,27 @@ a:hover {{ text-decoration: underline; }}
 .hm-api {{ background: var(--orange); color: #fff; }}
 .hm-none {{ background: transparent; }}
 .hm-legend {{ display: inline-block; padding: 2px 10px; border-radius: 4px; margin-right: 8px; font-weight: 600; color: #fff; }}
+.summary-table {{ max-width: 600px; margin: 12px 0 24px; }}
+.summary-table th {{ text-align: left; }}
+.summary-table td {{ text-align: right; }}
+.summary-table td:first-child {{ text-align: left; }}
+.root-cause {{ display: inline-block; padding: 2px 8px; border-radius: 4px;
+    font-size: 0.75rem; font-weight: 600; letter-spacing: 0.02em; }}
+.root-cause.client-initiated {{ background: #eff6ff; color: #2563eb; }}
+.root-cause.client-initiated-indirect {{ background: #f5f3ff; color: #7c3aed; }}
+.root-cause.dep-initiated {{ background: #fffbeb; color: #d97706; }}
+.root-cause.dep-initiated-indirect {{ background: #fffbeb; color: #d97706; }}
+.root-cause.indirect-dep-initiated {{ background: #fef2f2; color: #dc2626; }}
+.root-cause.unknown-initiation {{ background: #f3f4f6; color: #4b5563; }}
+.root-cause.n-a {{ background: #f3f4f6; color: #9ca3af; }}
+@media (prefers-color-scheme: dark) {{
+    :root:not([data-theme="light"]) .root-cause.client-initiated {{ background: #1e3a5f; color: #93c5fd; }}
+    :root:not([data-theme="light"]) .root-cause.client-initiated-indirect {{ background: #2e1065; color: #c4b5fd; }}
+    :root:not([data-theme="light"]) .root-cause.dep-initiated {{ background: #451a03; color: #fcd34d; }}
+    :root:not([data-theme="light"]) .root-cause.dep-initiated-indirect {{ background: #451a03; color: #fcd34d; }}
+    :root:not([data-theme="light"]) .root-cause.indirect-dep-initiated {{ background: #450a0a; color: #fca5a5; }}
+    :root:not([data-theme="light"]) .root-cause.unknown-initiation {{ background: #374151; color: #d1d5db; }}
+}}
 </style>
 </head>
 <body>
@@ -1269,7 +1431,7 @@ a:hover {{ text-decoration: underline; }}
     <h2>CVE Changes Per Commit</h2>
     <div style="overflow-x:auto">
     <table>
-        <thead><tr><th>Commit</th><th>Date</th><th>Message</th><th>Introduced</th><th>Resolved</th><th>Net</th><th>Details</th></tr></thead>
+        <thead><tr><th>Commit</th><th>Date</th><th>Message</th><th>Introduced</th><th>Resolved</th><th>Unique CVEs</th><th>Details</th></tr></thead>
         <tbody>{''.join(commit_rows)}</tbody>
     </table>
     </div>
@@ -1390,12 +1552,22 @@ function toggleCommit(row) {{
 </html>"""
 
 
+def _root_cause_badge(rc):
+    if not rc:
+        return ""
+    css = rc.lower().replace("_", "-")
+    label = rc.replace("_", " ").title()
+    return f"<span class='root-cause {css}'>{_esc(label)}</span>"
+
+
 def _commit_detail_html(diff):
     parts = []
     if diff.get("introduced"):
         rows = []
         for intr in diff["introduced"]:
             sev_cls = f"sev-{intr.get('severity', '').lower()}"
+            rc = intr.get("attributionRootCause")
+            rc_badge = _root_cause_badge(rc) if rc else ""
             rows.append(
                 f"<tr><td><a href='{_esc(intr['link'])}' target='_blank'>"
                 f"{_esc(intr['cveId'])}</a></td>"
@@ -1404,12 +1576,13 @@ def _commit_detail_html(diff):
                 f"<td class='mono'>{_esc(intr['dep'])}</td>"
                 f"<td>{_esc(intr.get('introductionMethod', ''))}</td>"
                 f"<td>{intr.get('depApis', 0)} APIs</td>"
-                f"<td>{', '.join(intr.get('theoCategories', []))}</td></tr>")
+                f"<td>{', '.join(intr.get('theoCategories', []))}</td>"
+                f"<td>{rc_badge}</td></tr>")
         parts.append(
             f"<div class='detail-section'><h4>Introduced ({len(diff['introduced'])})</h4>"
             f"<table class='detail-table'><thead><tr><th>CVE</th><th>Severity</th>"
             f"<th>Summary</th><th>Dependency</th><th>How</th><th>Dep APIs</th>"
-            f"<th>CVE Categories</th></tr></thead>"
+            f"<th>CVE Categories</th><th>Root Cause</th></tr></thead>"
             f"<tbody>{''.join(rows)}</tbody></table></div>")
 
     if diff.get("resolved"):
@@ -1417,6 +1590,8 @@ def _commit_detail_html(diff):
         for res in diff["resolved"]:
             sev_cls = f"sev-{res.get('severity', '').lower()}"
             updated = f" → {_esc(res['updatedTo'])}" if res.get("updatedTo") else ""
+            rc = res.get("attributionRootCause")
+            rc_badge = _root_cause_badge(rc) if rc else ""
             rows.append(
                 f"<tr><td><a href='{_esc(res['link'])}' target='_blank'>"
                 f"{_esc(res['cveId'])}</a></td>"
@@ -1425,12 +1600,13 @@ def _commit_detail_html(diff):
                 f"<td class='mono'>{_esc(res['dep'])}{updated}</td>"
                 f"<td>{_esc(res.get('resolutionMethod', ''))}</td>"
                 f"<td>{res.get('depApis', 0)} → {res.get('depApisAfter', '?')}</td>"
-                f"<td>{', '.join(res.get('theoCategories', []))}</td></tr>")
+                f"<td>{', '.join(res.get('theoCategories', []))}</td>"
+                f"<td>{rc_badge}</td></tr>")
         parts.append(
             f"<div class='detail-section'><h4>Resolved ({len(diff['resolved'])})</h4>"
             f"<table class='detail-table'><thead><tr><th>CVE</th><th>Severity</th>"
             f"<th>Summary</th><th>Dependency</th><th>How</th><th>APIs Change</th>"
-            f"<th>CVE Categories</th></tr></thead>"
+            f"<th>CVE Categories</th><th>Root Cause</th></tr></thead>"
             f"<tbody>{''.join(rows)}</tbody></table></div>")
 
     return "".join(parts) if parts else "<p style='color:var(--muted)'>No details</p>"
@@ -1456,6 +1632,8 @@ def main():
     parser.add_argument("--cache", help="OSV cache file path (default: <output>/osv_cache.json)")
     parser.add_argument("--refresh-cache", action="store_true",
                         help="Re-query OSV.dev even if cache exists")
+    parser.add_argument("--attribution",
+                        help="Path to attribution_results.json for root-cause correlation")
     args = parser.parse_args()
 
     timeline_path = Path(args.timeline)
@@ -1483,6 +1661,10 @@ def main():
         for _mod, mod_data in entry.get("reachability", {}).items():
             for dep_key in mod_data.get("depsDetail", {}):
                 unique_gavs.add(dep_key)
+            for relation in mod_data.get("apiDepCallers", []):
+                caller_gav = relation.get("depCallerGav")
+                if caller_gav:
+                    unique_gavs.add(caller_gav)
 
     print(f"Unique dependency versions: {len(unique_gavs)}")
 
@@ -1513,6 +1695,24 @@ def main():
                                if not d.get("isBaseline")
                                and (d.get("introduced") or d.get("resolved")))
     print(f"  {commits_with_changes} commits with CVE changes")
+
+    # Annotate CVE events with attribution root cause
+    attr_path = args.attribution
+    if not attr_path:
+        attr_path = out_dir / "attribution_results.json"
+    else:
+        attr_path = Path(attr_path)
+    if attr_path.exists():
+        attr_lookup = load_attribution_lookup(attr_path)
+        annotate_cve_diffs_with_attribution(diffs, attr_lookup)
+        matched = sum(1 for d in diffs
+                      for e in d.get("introduced", []) + d.get("resolved", [])
+                      if e.get("attributionRootCause"))
+        total_events = sum(len(d.get("introduced", [])) + len(d.get("resolved", []))
+                          for d in diffs)
+        print(f"  Attribution: {matched}/{total_events} CVE events matched to root cause")
+    else:
+        print(f"  No attribution data at {attr_path}")
 
     # Build lifecycles (for summary stats)
     lifecycles = build_lifecycles(states)

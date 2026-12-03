@@ -181,6 +181,82 @@ def enrich_from_snapshots(timeline):
         print(f"  Enriched {enriched} commit(s) from snapshot files")
 
 
+def _caller_gavs_by_ga(package_map_path):
+    """Build {group:artifact:version} candidates from Theo's package map."""
+    try:
+        package_map = json.loads(package_map_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+    result = {}
+    for coordinates in package_map.values():
+        for coordinate in coordinates:
+            parts = coordinate.split(":")
+            if len(parts) < 4:
+                continue
+            # PathMethod.artifactGa comes from PackageMatcher's legacy
+            # "groupId.artifactId" key, whereas reachability dep GAVs use
+            # the real groupId:artifactId coordinates.
+            ga = f"{parts[0]}.{parts[1]}"
+            gav = f"{parts[0]}:{parts[1]}:{parts[-1]}"
+            result.setdefault(ga, set()).add(gav)
+    return result
+
+
+def _api_owner_gav(dep_key):
+    parts = dep_key.split(":")
+    return ":".join(parts[:3]) if len(parts) >= 3 else dep_key
+
+
+def enrich_with_dep_callers(timeline, history_dir):
+    """Add each reachable API's recorded last third-party caller GAV.
+
+    Theo's existing reachable-detail.json keeps the fullPath endpoints, and
+    theo-package-map.json maps artifact GAs to resolved coordinates. No Java
+    report schema changes are required.
+    """
+    enriched = 0
+    for commit in timeline:
+        commit_key = commit.get("sha8", "")
+        for module, reach in commit.get("reachability", {}).items():
+            report_dir = Path(history_dir) / commit_key / module
+            try:
+                with open(report_dir / "reachable-detail.json") as f:
+                    reachable_detail = json.load(f)
+            except (OSError, json.JSONDecodeError):
+                reachable_detail = None
+            caller_gavs = _caller_gavs_by_ga(
+                report_dir / "theo-package-map.json")
+            if not isinstance(reachable_detail, dict) or not caller_gavs:
+                continue
+
+            relations = set()
+            for owner_gav, entries in reachable_detail.items():
+                owner = _api_owner_gav(owner_gav)
+                for entry in entries:
+                    path = entry.get("fullPath") or []
+                    # The second path element is the recorded dep caller.
+                    if len(path) < 2 or not isinstance(path[1], dict):
+                        continue
+                    caller_ga = path[1].get("artifactGa")
+                    if not caller_ga:
+                        continue
+                    for caller_gav in caller_gavs.get(caller_ga, ()):
+                        relations.add((owner, entry.get("sensitiveApi", ""),
+                                       caller_gav))
+
+            if relations:
+                reach["apiDepCallers"] = [
+                    {"dep": owner, "sensitiveApi": api,
+                     "depCallerGav": caller}
+                    for owner, api, caller in sorted(relations)
+                ]
+                enriched += len(relations)
+
+    if enriched:
+        print(f"  Enriched {enriched} API path(s) with dep-caller GAVs")
+
+
 def all_modules(timeline):
     mods = set()
     for c in timeline:
@@ -595,6 +671,7 @@ def main():
         sys.exit(1)
 
     enrich_from_snapshots(timeline)
+    enrich_with_dep_callers(timeline, src_dir)
 
     modules = all_modules(timeline)
     print(f"{len(timeline)} commits, {len(modules)} module(s): {modules}")
