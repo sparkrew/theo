@@ -61,6 +61,9 @@ public class JsonReportWriter {
                                     return m;
                                 }).toList());
                     }
+                    if (attr.packageMapConflictNote() != null) {
+                        entry.put("packageMapConflictNote", attr.packageMapConflictNote());
+                    }
                 }
             }
 

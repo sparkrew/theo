@@ -27,14 +27,6 @@ public class PackageMatcher {
             "java.", "jdk.", "javax.", "sun.", "jakarta.", "com.sun."
     );
 
-    /**
-     * Returns the Maven coordinates for a given package name.
-     * The coordinates are in the format "groupId:artifactId:version".
-     * If the package name is not found, it returns null.
-     *
-     * @param packageName The package name to look up.
-     * @return The Maven coordinates or null if not found.
-     */
     public static String getDependencyName(String packageName, Path packageMap) {
         if (!loaded) {
             loadDependencyMap(packageMap);
@@ -58,6 +50,32 @@ public class PackageMatcher {
         }
         log.error("Package '{}' not found in the dependency map. ", packageName);
         return null;
+    }
+
+    /**
+     * Returns all dependency GAs (groupId.artifactId format) that share the
+     * given package name. Used to detect package map conflicts where multiple
+     * deps own the same Java package.
+     */
+    public static List<String> getAllDependencyGas(String packageName, Path packageMap) {
+        if (!loaded) {
+            loadDependencyMap(packageMap);
+        }
+        if (packageName == null || packageName.isEmpty()) {
+            return List.of();
+        }
+        List<String> gavs = dependencyMap.get(packageName);
+        if (gavs == null || gavs.size() <= 1) {
+            return List.of();
+        }
+        List<String> result = new ArrayList<>();
+        for (String gav : gavs) {
+            String[] parts = gav.split(":");
+            if (parts.length >= 2) {
+                result.add(parts[0] + "." + parts[1]);
+            }
+        }
+        return result;
     }
 
     private static void loadDependencyMap(Path packageMap) {

@@ -135,7 +135,7 @@ public class ChangeDetector {
                     prevBoundaryKeys, prevVersions, currVersions);
             attributions.add(new AttributedChange(entry, "ADDED", result.rootCause, depGa,
                     describeAttribution(result.rootCause, depGa, result.changedDeps),
-                    result.changedDeps));
+                    result.changedDeps, result.packageMapConflictNote));
         }
 
         for (SensitiveApiEntry entry : removedEntries) {
@@ -143,13 +143,18 @@ public class ChangeDetector {
                     currBoundaryKeys, prevVersions, currVersions);
             attributions.add(new AttributedChange(entry, "REMOVED", result.rootCause, depGa,
                     describeAttribution(result.rootCause, depGa, result.changedDeps),
-                    result.changedDeps));
+                    result.changedDeps, result.packageMapConflictNote));
         }
 
         return attributions;
     }
 
-    private record ClassificationResult(RootCause rootCause, List<ChangedDependency> changedDeps) {}
+    private record ClassificationResult(RootCause rootCause, List<ChangedDependency> changedDeps,
+                                         String packageMapConflictNote) {
+        ClassificationResult(RootCause rootCause, List<ChangedDependency> changedDeps) {
+            this(rootCause, changedDeps, null);
+        }
+    }
 
     private ClassificationResult classifyChange(SensitiveApiEntry entry, String depGa,
                                                  boolean depVersionChanged, Set<String> boundaryKeys,
@@ -171,6 +176,11 @@ public class ChangeDetector {
                 if (!changedDeps.isEmpty()) {
                     return new ClassificationResult(RootCause.INDIRECT_DEP_INITIATED, changedDeps);
                 }
+                ClassificationResult conflictResult = checkPackageMapConflicts(
+                        entry, depGa, prevVersions, currVersions);
+                if (conflictResult != null) {
+                    return conflictResult;
+                }
             }
             return new ClassificationResult(RootCause.UNKNOWN_INITIATION, List.of());
         } else {
@@ -178,6 +188,28 @@ public class ChangeDetector {
                     isIndirect ? RootCause.CLIENT_INITIATED_INDIRECT : RootCause.CLIENT_INITIATED,
                     List.of());
         }
+    }
+
+    private ClassificationResult checkPackageMapConflicts(SensitiveApiEntry entry, String depGa,
+                                                           Map<String, String> prevVersions,
+                                                           Map<String, String> currVersions) {
+        List<String> conflicts = entry.conflictingDepGas();
+        if (conflicts == null || conflicts.isEmpty()) return null;
+        for (String conflictGa : conflicts) {
+            if (conflictGa.equals(depGa)) continue;
+            String prevVer = prevVersions.get(conflictGa);
+            String currVer = currVersions.get(conflictGa);
+            if (prevVer == null && currVer == null) continue;
+            if (prevVer != null && prevVer.equals(currVer)) continue;
+            String note = "Package map conflict: " + conflictGa
+                    + " shares a Java package with a dep on the path";
+            List<ChangedDependency> cd = List.of(new ChangedDependency(
+                    conflictGa, 0,
+                    prevVer != null ? prevVer : "(new)",
+                    currVer != null ? currVer : "(removed)"));
+            return new ClassificationResult(RootCause.INDIRECT_DEP_INITIATED, cd, note);
+        }
+        return null;
     }
 
     private List<ChangedDependency> findChangedPathDeps(SensitiveApiEntry entry, String depGa,

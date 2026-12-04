@@ -12,11 +12,18 @@ public record AttributedChange(
         RootCause rootCause,
         String depGa,
         String explanation,
-        List<ChangedDependency> changedDeps
+        List<ChangedDependency> changedDeps,
+        String packageMapConflictNote
 ) {
     public AttributedChange(SensitiveApiEntry entry, String changeDirection,
                             RootCause rootCause, String depGa, String explanation) {
-        this(entry, changeDirection, rootCause, depGa, explanation, List.of());
+        this(entry, changeDirection, rootCause, depGa, explanation, List.of(), null);
+    }
+
+    public AttributedChange(SensitiveApiEntry entry, String changeDirection,
+                            RootCause rootCause, String depGa, String explanation,
+                            List<ChangedDependency> changedDeps) {
+        this(entry, changeDirection, rootCause, depGa, explanation, changedDeps, null);
     }
 }
 

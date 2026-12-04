@@ -318,14 +318,20 @@ public class AnalysisOrchestrator {
     private static SensitiveApiEntry normalizePathDeps(SensitiveApiEntry entry,
                                                         Map<String, String> gaMapping) {
         List<String> pathDeps = entry.pathDependencyGas();
-        if (pathDeps == null || pathDeps.isEmpty()) return entry;
-        List<String> normalized = pathDeps.stream()
-                .map(ga -> gaMapping.getOrDefault(ga, ga))
-                .toList();
+        List<String> conflicts = entry.conflictingDepGas();
+        boolean hasPathDeps = pathDeps != null && !pathDeps.isEmpty();
+        boolean hasConflicts = conflicts != null && !conflicts.isEmpty();
+        if (!hasPathDeps && !hasConflicts) return entry;
+        List<String> normalizedPath = hasPathDeps
+                ? pathDeps.stream().map(ga -> gaMapping.getOrDefault(ga, ga)).toList()
+                : null;
+        List<String> normalizedConflicts = hasConflicts
+                ? conflicts.stream().map(ga -> gaMapping.getOrDefault(ga, ga)).toList()
+                : null;
         return new SensitiveApiEntry(
                 entry.sensitiveApi(), entry.entryPoint(), entry.accessType(),
                 entry.dependencies(), entry.fullPath(), entry.category(), entry.subcategory(),
-                normalized, entry.callDepth());
+                normalizedPath, entry.callDepth(), normalizedConflicts);
     }
 
     public record DependencyInfo(

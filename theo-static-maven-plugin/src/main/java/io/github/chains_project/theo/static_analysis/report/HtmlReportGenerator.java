@@ -976,6 +976,10 @@ public class HtmlReportGenerator {
             }
             sb.append(String.join("; ", parts)).append("]</span>");
         }
+        if (attr.packageMapConflictNote() != null) {
+            sb.append(" <span class=\"dep-meta\" style=\"color:#b45309\">⚠ ")
+                .append(escapeHtml(attr.packageMapConflictNote())).append("</span>");
+        }
         return sb.toString();
     }
 

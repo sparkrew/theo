@@ -36,12 +36,23 @@ public record SensitiveApiEntry(
         List<String> pathDependencyGas,
 
         /** Total number of methods in the call chain from entry point to the sensitive API. */
-        int callDepth
+        int callDepth,
+
+        /** Alternative dep GAs from package map conflicts found along the path. */
+        List<String> conflictingDepGas
 ) {
     public SensitiveApiEntry(String sensitiveApi, String entryPoint, String accessType,
                              List<String> dependencies, List<PathMethod> fullPath,
                              String category, String subcategory) {
         this(sensitiveApi, entryPoint, accessType, dependencies, fullPath,
-             category, subcategory, null, 0);
+             category, subcategory, null, 0, null);
+    }
+
+    public SensitiveApiEntry(String sensitiveApi, String entryPoint, String accessType,
+                             List<String> dependencies, List<PathMethod> fullPath,
+                             String category, String subcategory,
+                             List<String> pathDependencyGas, int callDepth) {
+        this(sensitiveApi, entryPoint, accessType, dependencies, fullPath,
+             category, subcategory, pathDependencyGas, callDepth, null);
     }
 }

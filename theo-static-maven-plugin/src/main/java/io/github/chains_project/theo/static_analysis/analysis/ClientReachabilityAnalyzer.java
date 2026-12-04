@@ -210,6 +210,24 @@ public class ClientReachabilityAnalyzer {
                                 }
                                 int callDepth = path.size();
 
+                                Set<String> conflicting = new LinkedHashSet<>();
+                                Set<String> pathDepGaSet = new HashSet<>(pathDepGas);
+                                for (int m = firstThirdPartyIndex; m < path.size() - 1; m++) {
+                                    MethodSignature mid = path.get(m);
+                                    if (isThirdPartyMethod(mid, ignoredPrefixes)) {
+                                        String midPkg = extractPackageName(
+                                                formatMethodSignature(mid), ignoredPrefixes);
+                                        if (midPkg != null) {
+                                            for (String altGa : PackageMatcher.getAllDependencyGas(
+                                                    midPkg, packageMapPath)) {
+                                                if (!pathDepGaSet.contains(altGa)) {
+                                                    conflicting.add(altGa);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
                                 String[] catInfo = categoryLookup.get(stripParams(sensitiveApiName));
                                 String category = catInfo != null ? catInfo[0] : null;
                                 String subcategory = catInfo != null ? catInfo[1] : null;
@@ -223,7 +241,8 @@ public class ClientReachabilityAnalyzer {
                                         category,
                                         subcategory,
                                         List.copyOf(pathDepGas),
-                                        callDepth
+                                        callDepth,
+                                        conflicting.isEmpty() ? null : List.copyOf(conflicting)
                                 );
 
                                 entriesByDep.computeIfAbsent(depGav, k -> new ArrayList<>()).add(apiEntry);
