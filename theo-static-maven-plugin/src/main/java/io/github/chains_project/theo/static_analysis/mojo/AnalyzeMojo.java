@@ -16,6 +16,7 @@ import io.github.chains_project.theo.static_analysis.model.ChangeSet;
 import io.github.chains_project.theo.static_analysis.model.DependencyReport;
 import io.github.chains_project.theo.static_analysis.report.CliReporter;
 import io.github.chains_project.theo.static_analysis.report.HtmlReportGenerator;
+import io.github.chains_project.theo.static_analysis.report.JsonReportWriter;
 import io.github.chains_project.theo.static_analysis.report.PomSuggestionGenerator;
 import org.apache.maven.artifact.Artifact;
 import org.apache.maven.plugin.AbstractMojo;
@@ -217,6 +218,10 @@ public class AnalyzeMojo extends AbstractMojo {
             HtmlReportGenerator reportGen = new HtmlReportGenerator();
             reportGen.generateReports(summary, changeSet, reportDir.toPath(), reachableOnly,
                     previousRun, depChangesOnly, hideRemovals);
+
+            JsonReportWriter jsonWriter = new JsonReportWriter();
+            jsonWriter.writeChangesJson(summary, changeSet, reportDir.toPath(),
+                    reachableOnly, previousRun);
 
             if (changeSet.hasPreviousRun() && changeSet.hasChanges()) {
                 PomSuggestionGenerator pomGen = new PomSuggestionGenerator();

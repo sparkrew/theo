@@ -28,6 +28,13 @@ public class AnalysisSummary {
     private long analyzedAt;
 
     /**
+     * Version map for ALL resolved Maven dependencies (GA → version),
+     * not just those with DependencyReports. Persisted to cache so
+     * the previous run's full version map is available for change detection.
+     */
+    private Map<String, String> allDependencyVersions;
+
+    /**
      * Client-rooted reachable entries keyed by dep GAV, with full call paths
      * starting from the client project's methods. Not persisted to cache —
      * only populated for the current run's report generation.
@@ -150,5 +157,13 @@ public class AnalysisSummary {
 
     public boolean hasBoundaryInteractions() {
         return boundaryInteractions != null && !boundaryInteractions.isEmpty();
+    }
+
+    public Map<String, String> getAllDependencyVersions() {
+        return allDependencyVersions;
+    }
+
+    public void setAllDependencyVersions(Map<String, String> allDependencyVersions) {
+        this.allDependencyVersions = allDependencyVersions;
     }
 }

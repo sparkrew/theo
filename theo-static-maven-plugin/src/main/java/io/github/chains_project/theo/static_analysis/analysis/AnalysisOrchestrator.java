@@ -133,13 +133,26 @@ public class AnalysisOrchestrator {
             normalizedBoundaries.add(new BoundaryInteraction(bi.clientMethod(), bi.depMethod(), normalizedGa));
         }
 
+        // Normalize pathDependencyGas in reachable entries
+        for (Map.Entry<String, List<SensitiveApiEntry>> ne : normalizedEntries.entrySet()) {
+            ne.setValue(ne.getValue().stream()
+                    .map(e -> normalizePathDeps(e, depGaMapping))
+                    .toList());
+        }
+
         // Step 3: Merge into AnalysisSummary
+        Map<String, String> allDepVersions = new HashMap<>();
+        for (DependencyInfo dep : dependencies) {
+            allDepVersions.put(dep.groupId() + ":" + dep.artifactId(), dep.version());
+        }
+
         AnalysisSummary summary = new AnalysisSummary(
                 projectGroupId, projectArtifactId, projectVersion,
                 reports, reachable, System.currentTimeMillis()
         );
         summary.setReachableEntries(normalizedEntries);
         summary.setBoundaryInteractions(normalizedBoundaries);
+        summary.setAllDependencyVersions(allDepVersions);
 
         // Step 4: Cache this run for future change detection
         cacheManager.storeLastRun(summary);
@@ -244,7 +257,7 @@ public class AnalysisOrchestrator {
             }
         }
 
-        // Normalize boundary GAs for the reachable-only path
+        // Normalize boundary GAs and pathDependencyGas for the reachable-only path
         Map<String, String> depGaMapping = new HashMap<>();
         for (DependencyInfo dep : dependencies) {
             String matcherGa = dep.groupId() + "." + dep.artifactId();
@@ -256,12 +269,34 @@ public class AnalysisOrchestrator {
             normalizedBoundaries.add(new BoundaryInteraction(bi.clientMethod(), bi.depMethod(), normalizedGa));
         }
 
+        // Normalize pathDependencyGas in entries stored in reports
+        for (DependencyReport report : reports) {
+            if (report.getSensitiveApis() != null) {
+                report.setSensitiveApis(report.getSensitiveApis().stream()
+                        .map(e -> normalizePathDeps(e, depGaMapping))
+                        .toList());
+            }
+        }
+        // Rebuild reachableEntryMap after normalization
+        reachableEntryMap.clear();
+        for (DependencyReport report : reports) {
+            if (report.hasSensitiveApis()) {
+                reachableEntryMap.put(report.gav(), report.getSensitiveApis());
+            }
+        }
+
+        Map<String, String> allDepVersions = new HashMap<>();
+        for (DependencyInfo dep : dependencies) {
+            allDepVersions.put(dep.groupId() + ":" + dep.artifactId(), dep.version());
+        }
+
         AnalysisSummary summary = new AnalysisSummary(
                 projectGroupId, projectArtifactId, projectVersion,
                 reports, reachableKeys, System.currentTimeMillis()
         );
         summary.setReachableEntries(reachableEntryMap);
         summary.setBoundaryInteractions(normalizedBoundaries);
+        summary.setAllDependencyVersions(allDepVersions);
 
         cacheManager.storeLastRun(summary);
         return summary;
@@ -280,6 +315,19 @@ public class AnalysisOrchestrator {
      * Info about a single dependency to analyze. This is a simple value holder
      * that bundles everything the orchestrator needs to process one dependency.
      */
+    private static SensitiveApiEntry normalizePathDeps(SensitiveApiEntry entry,
+                                                        Map<String, String> gaMapping) {
+        List<String> pathDeps = entry.pathDependencyGas();
+        if (pathDeps == null || pathDeps.isEmpty()) return entry;
+        List<String> normalized = pathDeps.stream()
+                .map(ga -> gaMapping.getOrDefault(ga, ga))
+                .toList();
+        return new SensitiveApiEntry(
+                entry.sensitiveApi(), entry.entryPoint(), entry.accessType(),
+                entry.dependencies(), entry.fullPath(), entry.category(), entry.subcategory(),
+                normalized, entry.callDepth());
+    }
+
     public record DependencyInfo(
             String groupId, String artifactId, String version, String type,
             Path jarPath, Set<String> packageNames,

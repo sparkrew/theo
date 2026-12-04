@@ -193,6 +193,23 @@ public class ClientReachabilityAnalyzer {
                                         new PathMethod(depCaller, depCallerGa)
                                 );
 
+                                List<String> pathDepGas = new ArrayList<>();
+                                String entryDepGa = resolveArtifactGa(thirdPartyFormatted, ignoredPrefixes, packageMapPath);
+                                if (entryDepGa != null) {
+                                    pathDepGas.add(entryDepGa);
+                                }
+                                for (int m = firstThirdPartyIndex + 1; m < path.size() - 1; m++) {
+                                    MethodSignature mid = path.get(m);
+                                    if (isThirdPartyMethod(mid, ignoredPrefixes)) {
+                                        String midGa = resolveArtifactGa(
+                                                formatMethodSignature(mid), ignoredPrefixes, packageMapPath);
+                                        if (midGa != null && !pathDepGas.contains(midGa)) {
+                                            pathDepGas.add(midGa);
+                                        }
+                                    }
+                                }
+                                int callDepth = path.size();
+
                                 String[] catInfo = categoryLookup.get(stripParams(sensitiveApiName));
                                 String category = catInfo != null ? catInfo[0] : null;
                                 String subcategory = catInfo != null ? catInfo[1] : null;
@@ -204,7 +221,9 @@ public class ClientReachabilityAnalyzer {
                                         List.of(depGav),
                                         fullPath,
                                         category,
-                                        subcategory
+                                        subcategory,
+                                        List.copyOf(pathDepGas),
+                                        callDepth
                                 );
 
                                 entriesByDep.computeIfAbsent(depGav, k -> new ArrayList<>()).add(apiEntry);

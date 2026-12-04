@@ -933,7 +933,6 @@ public class HtmlReportGenerator {
             changes.put("byCategory", changesByCat);
             stats.put("changes", changes);
 
-            // Attribution counts
             Map<String, Integer> attrCounts = new LinkedHashMap<>();
             for (RootCause rc : RootCause.values()) {
                 attrCounts.put(rc.name(), 0);
@@ -967,7 +966,17 @@ public class HtmlReportGenerator {
 
     private String rootCauseBadge(AttributedChange attr) {
         if (attr == null || attr.rootCause() == null) return "";
-        return rootCauseBadgeHtml(attr.rootCause());
+        StringBuilder sb = new StringBuilder(rootCauseBadgeHtml(attr.rootCause()));
+        if (attr.changedDeps() != null && !attr.changedDeps().isEmpty()) {
+            sb.append(" <span class=\"dep-meta\">[");
+            List<String> parts = new ArrayList<>();
+            for (ChangedDependency cd : attr.changedDeps()) {
+                parts.add(escapeHtml(cd.depGa()) + " pos " + cd.pathPosition()
+                        + " " + escapeHtml(cd.oldVersion()) + "→" + escapeHtml(cd.newVersion()));
+            }
+            sb.append(String.join("; ", parts)).append("]</span>");
+        }
+        return sb.toString();
     }
 
     private static String rootCauseBadgeHtml(RootCause cause) {

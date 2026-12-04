@@ -30,6 +30,18 @@ public record SensitiveApiEntry(
         String category,
 
         /** More specific classification within the category, if available. */
-        String subcategory
+        String subcategory,
+
+        /** Ordered unique dependency GAs along the call path (entry dep through dep caller). */
+        List<String> pathDependencyGas,
+
+        /** Total number of methods in the call chain from entry point to the sensitive API. */
+        int callDepth
 ) {
+    public SensitiveApiEntry(String sensitiveApi, String entryPoint, String accessType,
+                             List<String> dependencies, List<PathMethod> fullPath,
+                             String category, String subcategory) {
+        this(sensitiveApi, entryPoint, accessType, dependencies, fullPath,
+             category, subcategory, null, 0);
+    }
 }
