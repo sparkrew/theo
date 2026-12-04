@@ -3,7 +3,7 @@
 Post-hoc attribution of sensitive API changes across project history.
 
 Aggregates attribution totals from Theo's stats.json and reads per-API
-addition badges from Theo's changes.html for CVE correlation.
+changes from Theo's changes.json.
 
 Usage:
     python3 attribute_api_changes.py [<reports_base_dir>] [--output <dir>]
@@ -12,11 +12,9 @@ Usage:
 
 import argparse
 import json
-import re
 import sys
 from collections import defaultdict
 from datetime import datetime
-from html.parser import HTMLParser
 from pathlib import Path
 
 
@@ -40,11 +38,6 @@ CRITICALITY = {
     "UNKNOWN_INITIATION": 0,
 }
 
-ROOT_CAUSE_CLASSES = {
-    cause.lower().replace("_", "-"): cause for cause in CAUSES
-}
-
-
 def load_json(path):
     try:
         with open(path) as f:
@@ -59,119 +52,48 @@ def dep_ga(dep_key):
     return ":".join(parts[:2]) if len(parts) >= 2 else dep_key
 
 
-class TheoChangesParser(HTMLParser):
-    """Extract dependency-level API addition badges from Theo changes.html."""
-
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
-        self.dependencies = []
-        self.additions = []
-        self.current_api = None
-        self.gav_capture = None
-
-    def handle_starttag(self, tag, attrs):
-        attrs = dict(attrs)
-        classes = set((attrs.get("class") or "").split())
-
-        if tag == "details" and "dependency" in classes:
-            self.dependencies.append({
-                "gav": "", "nested_details": 0, "rootCause": None,
+def load_theo_changes_json(json_path):
+    """Read per-API changes from Theo's changes.json."""
+    data = load_json(json_path)
+    if not data:
+        return None
+    changes = []
+    for mod in data.get("modified", []):
+        ga = mod.get("groupId", "") + ":" + mod.get("artifactId", "")
+        for api_entry in mod.get("addedApis", []):
+            rc = api_entry.get("rootCause")
+            change = {
+                "direction": "ADDED",
+                "depGa": ga,
+                "rootCause": rc,
+                "criticality": CRITICALITY.get(rc, 0),
+                "sensitiveApi": api_entry.get("sensitiveApi", ""),
+                "accessType": api_entry.get("accessType"),
+                "callDepth": api_entry.get("callDepth", 0),
+                "pathDependencyGas": api_entry.get("pathDependencyGas"),
+                "changedDeps": api_entry.get("changedDeps"),
+                "packageMapConflictNote": api_entry.get("packageMapConflictNote"),
+            }
+            changes.append(change)
+        for api_entry in mod.get("removedApis", []):
+            changes.append({
+                "direction": "REMOVED",
+                "depGa": ga,
+                "rootCause": None,
+                "criticality": 0,
+                "sensitiveApi": api_entry.get("sensitiveApi", ""),
+                "accessType": api_entry.get("accessType"),
             })
-        elif tag == "details" and self.dependencies:
-            self.dependencies[-1]["nested_details"] += 1
-            if "sensitive-api" in classes:
-                direction = "ADDED" if "added" in classes else (
-                    "REMOVED" if "removed" in classes else None)
-                if direction:
-                    self.current_api = {
-                        "direction": direction, "rootCause": None,
-                        "sensitiveApi": "", "capture_api": True,
-                        "container": "details", "accessType": None,
-                    }
-
-        if tag == "span" and "dep-gav" in classes and self.dependencies:
-            self.gav_capture = self.dependencies[-1]
-
-        if tag == "div" and "api-entry" in classes and self.dependencies:
-            direction = "ADDED" if "added" in classes else (
-                "REMOVED" if "removed" in classes else None)
-            if direction:
-                self.current_api = {"direction": direction, "rootCause": None,
-                                    "sensitiveApi": "", "capture_api": True,
-                                    "container": "div", "accessType": None}
-
-        if tag == "span" and self.current_api:
-            if "root-cause" in classes:
-                self.current_api["rootCause"] = self._root_cause(classes)
-                self.current_api["capture_api"] = False
-            elif "access-type" in classes:
-                self.current_api["accessType"] = "DIRECT" if "direct" in classes else "INDIRECT"
-                self.current_api["capture_api"] = False
-        elif tag == "span" and "root-cause" in classes and self.dependencies:
-            # Theo puts the badge on the dependency summary for entirely new
-            # dependencies; their API rows have no individual root-cause badge.
-            self.dependencies[-1]["rootCause"] = self._root_cause(classes)
-
-    @staticmethod
-    def _root_cause(classes):
-        return next((ROOT_CAUSE_CLASSES[c] for c in classes
-                     if c in ROOT_CAUSE_CLASSES), None)
-
-    def handle_data(self, data):
-        if self.gav_capture is not None:
-            self.gav_capture["gav"] += data
-        if self.current_api and self.current_api["capture_api"]:
-            self.current_api["sensitiveApi"] += data
-
-    def handle_endtag(self, tag):
-        if tag == "span" and self.gav_capture is not None:
-            self.gav_capture = None
-
-        if (tag == "summary" and self.current_api
-                and self.current_api["container"] == "details"):
-            self._finish_api()
-
-        if (tag == "div" and self.current_api
-                and self.current_api["container"] == "div"):
-            self._finish_api()
-
-        if tag == "details" and self.dependencies:
-            if self.dependencies[-1]["nested_details"]:
-                self.dependencies[-1]["nested_details"] -= 1
-            else:
-                self.dependencies.pop()
-
-    def _finish_api(self):
-        api = self.current_api
-        self.current_api = None
-        dependency = self.dependencies[-1] if self.dependencies else {}
-        gav = dependency.get("gav", "").strip()
-        if not gav:
-            return
-        api_name = re.sub(r"^\s*[+-]\s*", "", api["sensitiveApi"]).strip()
-        root_cause = api["rootCause"] or dependency.get("rootCause")
-        access_type = api.get("accessType")
-        if root_cause == "CLIENT_INITIATED" and access_type == "INDIRECT":
-            root_cause = "CLIENT_INITIATED_INDIRECT"
-        elif root_cause == "DEP_INITIATED" and access_type == "INDIRECT":
-            root_cause = "DEP_INITIATED_INDIRECT"
-        self.additions.append({
-            "direction": api["direction"],
-            "depGa": dep_ga(gav),
-            "rootCause": root_cause,
-            "criticality": CRITICALITY.get(root_cause, 0),
-            "sensitiveApi": api_name,
+    for added_dep in data.get("addedDependencies", []):
+        ga = added_dep.get("groupId", "") + ":" + added_dep.get("artifactId", "")
+        changes.append({
+            "direction": "ADDED",
+            "depGa": ga,
+            "rootCause": "CLIENT_INITIATED",
+            "criticality": CRITICALITY["CLIENT_INITIATED"],
+            "sensitiveApi": "",
         })
-
-
-def load_theo_additions(changes_path):
-    """Read added API attribution badges from a Theo changes.html report."""
-    try:
-        parser = TheoChangesParser()
-        parser.feed(changes_path.read_text(encoding="utf-8"))
-        return parser.additions
-    except OSError:
-        return []
+    return changes
 
 
 def analyze_project(project_dir, history_dir=None):
@@ -223,8 +145,10 @@ def analyze_project(project_dir, history_dir=None):
                 if cause in CAUSES:
                     summary[cause] += count
 
-            # Parse only Theo's additions and badges for commit/dependency matching.
-            for change in load_theo_additions(report_dir / "changes.html"):
+            raw_changes = load_theo_changes_json(report_dir / "changes.json")
+            if raw_changes is None:
+                continue
+            for change in raw_changes:
                 if change["direction"] != "ADDED":
                     commit_removals.add((change["depGa"], change["sensitiveApi"]))
                     continue

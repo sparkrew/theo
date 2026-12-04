@@ -136,9 +136,10 @@ For the full scenario catalog and decision algorithm, see [docs/attribution-scen
 
 ### Additional output files
 
-The analysis generates three additional JSON files in `target/theo-report/` for downstream tooling:
+The analysis generates additional JSON files in `target/theo-report/` for downstream tooling:
 
-- `reachable-detail.json` -- Full sensitive API entry data with call paths and artifact ownership per method
+- `reachable-detail.json` -- Full sensitive API entry data with call paths, artifact ownership per method, and all dependency GAs along each path (`pathDependencyGas`)
+- `changes.json` -- Per-API change data with root cause, changed deps (GA + position + old/new version), path deps, call depth, and package map conflict notes. This is the machine-readable equivalent of `changes.html` — downstream scripts should prefer it over HTML parsing.
 - `boundary-interactions.json` -- All client→dep boundary crossings (not just those leading to sensitive APIs)
 - `theo-package-map.json` -- Package-to-dependency mapping used for attribution
 
@@ -167,6 +168,10 @@ The first run can take a few minutes to complete becuase it analyzes all the dep
 Change detection compares the current run against the previous one stored in the cache. For accurate diffs, use the same mode consistently. Switching between `reachableOnly` and full analysis between runs will produce misleading changes because the two summaries have different scopes.
 
 Like many other tools with caches, Theo also suffers from the age-old problem of cache invalidation. If you see any weird results between runs, please clear the cache (`rm -rf ~/.theo/cache/`) and try again.
+
+## Future work
+
+- **CVE enrichment for all path deps in `cve-check` goal**: The `cve-check` Maven goal currently queries CVEs only for dependencies that own reachable sensitive APIs. Now that Theo records all dependency GAs along each call path (`pathDependencyGas`), the `cve-check` goal should also query and report CVEs for intermediary dependencies on the path. This would surface vulnerabilities in transitive deps that relay sensitive API access, even when those deps don't own any sensitive APIs themselves. The Python analysis scripts (`track_cve_changes.py`) already include path deps in CVE queries.
 
 ## Design
 

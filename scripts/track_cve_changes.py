@@ -394,25 +394,35 @@ def build_commit_cve_states(timeline, osv_cache, snap_dep_cats=None):
     states = []
     for entry in timeline:
         reach = entry.get("reachability", {})
-        cve_set = {}  # (cve_id, dep_ga) -> {cve_info + dep}
+        cve_set = {}
         dep_detail_all = {}
         cve_dep_detail_all = {}
         caller_api_pairs = set()
+        path_positions = {}
 
         for _mod, mod_data in reach.items():
             for dep_key, api_count in mod_data.get("depsDetail", {}).items():
                 dep_detail_all[dep_key] = api_count
                 cve_dep_detail_all[dep_key] = api_count
-
-            # The reachable snapshot is grouped by the dependency directly
-            # called by the client. Include the last third-party caller GAVs
-            # as additional CVE-query targets for indirect paths.
             for relation in mod_data.get("apiDepCallers", []):
                 caller_gav = relation.get("depCallerGav")
                 if caller_gav:
                     caller_api_pairs.add((caller_gav,
                                           relation.get("dep", ""),
                                           relation.get("sensitiveApi", "")))
+            for relation in mod_data.get("apiPathDeps", []):
+                for pd in relation.get("pathDepGavs", []):
+                    if isinstance(pd, dict):
+                        gav = pd.get("gav", "")
+                        pos = pd.get("pathPosition", 0)
+                    else:
+                        gav, pos = pd, 0
+                    if gav:
+                        caller_api_pairs.add((gav,
+                                              relation.get("dep", ""),
+                                              relation.get("sensitiveApi", "")))
+                        if gav not in path_positions:
+                            path_positions[gav] = pos
 
         for caller_gav, _owner, _api in caller_api_pairs:
             cve_dep_detail_all[caller_gav] = (
@@ -427,6 +437,7 @@ def build_commit_cve_states(timeline, osv_cache, snap_dep_cats=None):
                         **cve,
                         "dep": dep_key,
                         "depApis": cve_dep_detail_all.get(dep_key, 0),
+                        "pathPosition": path_positions.get(dep_key, 0),
                     }
 
         sha = entry.get("sha", "")
@@ -536,6 +547,7 @@ def compute_cve_diffs(states, timeline=None):
                                          "link", "cweIds", "theoCategories"]},
                 "dep": info["dep"],
                 "depApis": info["depApis"],
+                "pathPosition": info.get("pathPosition", 0),
                 "introductionMethod": method,
                 "previousDep": prev_dep_for_ga,
                 "depApisBefore": dep_apis_before,
@@ -555,6 +567,7 @@ def compute_cve_diffs(states, timeline=None):
                                          "link", "cweIds", "theoCategories"]},
                 "dep": info["dep"],
                 "depApis": info["depApis"],
+                "pathPosition": info.get("pathPosition", 0),
                 "resolutionMethod": method,
                 "updatedTo": new_dep,
                 "depApisAfter": dep_apis_after,
@@ -1568,12 +1581,14 @@ def _commit_detail_html(diff):
             sev_cls = f"sev-{intr.get('severity', '').lower()}"
             rc = intr.get("attributionRootCause")
             rc_badge = _root_cause_badge(rc) if rc else ""
+            pos = intr.get("pathPosition", 0)
+            pos_label = f" (pos {pos})" if pos else ""
             rows.append(
                 f"<tr><td><a href='{_esc(intr['link'])}' target='_blank'>"
                 f"{_esc(intr['cveId'])}</a></td>"
                 f"<td><span class='badge {sev_cls}'>{_esc(intr.get('severity', '?'))}</span></td>"
                 f"<td>{_esc(intr.get('summary', '')[:80])}</td>"
-                f"<td class='mono'>{_esc(intr['dep'])}</td>"
+                f"<td class='mono'>{_esc(intr['dep'])}{_esc(pos_label)}</td>"
                 f"<td>{_esc(intr.get('introductionMethod', ''))}</td>"
                 f"<td>{intr.get('depApis', 0)} APIs</td>"
                 f"<td>{', '.join(intr.get('theoCategories', []))}</td>"
@@ -1581,7 +1596,7 @@ def _commit_detail_html(diff):
         parts.append(
             f"<div class='detail-section'><h4>Introduced ({len(diff['introduced'])})</h4>"
             f"<table class='detail-table'><thead><tr><th>CVE</th><th>Severity</th>"
-            f"<th>Summary</th><th>Dependency</th><th>How</th><th>Dep APIs</th>"
+            f"<th>Summary</th><th>Dependency (path pos)</th><th>How</th><th>Dep APIs</th>"
             f"<th>CVE Categories</th><th>Root Cause</th></tr></thead>"
             f"<tbody>{''.join(rows)}</tbody></table></div>")
 
@@ -1592,12 +1607,14 @@ def _commit_detail_html(diff):
             updated = f" → {_esc(res['updatedTo'])}" if res.get("updatedTo") else ""
             rc = res.get("attributionRootCause")
             rc_badge = _root_cause_badge(rc) if rc else ""
+            pos = res.get("pathPosition", 0)
+            pos_label = f" (pos {pos})" if pos else ""
             rows.append(
                 f"<tr><td><a href='{_esc(res['link'])}' target='_blank'>"
                 f"{_esc(res['cveId'])}</a></td>"
                 f"<td><span class='badge {sev_cls}'>{_esc(res.get('severity', '?'))}</span></td>"
                 f"<td>{_esc(res.get('summary', '')[:80])}</td>"
-                f"<td class='mono'>{_esc(res['dep'])}{updated}</td>"
+                f"<td class='mono'>{_esc(res['dep'])}{_esc(pos_label)}{updated}</td>"
                 f"<td>{_esc(res.get('resolutionMethod', ''))}</td>"
                 f"<td>{res.get('depApis', 0)} → {res.get('depApisAfter', '?')}</td>"
                 f"<td>{', '.join(res.get('theoCategories', []))}</td>"
@@ -1605,7 +1622,7 @@ def _commit_detail_html(diff):
         parts.append(
             f"<div class='detail-section'><h4>Resolved ({len(diff['resolved'])})</h4>"
             f"<table class='detail-table'><thead><tr><th>CVE</th><th>Severity</th>"
-            f"<th>Summary</th><th>Dependency</th><th>How</th><th>APIs Change</th>"
+            f"<th>Summary</th><th>Dependency (path pos)</th><th>How</th><th>APIs Change</th>"
             f"<th>CVE Categories</th><th>Root Cause</th></tr></thead>"
             f"<tbody>{''.join(rows)}</tbody></table></div>")
 
@@ -1655,7 +1672,6 @@ def main():
     print(f"Project: {project}")
     print(f"Timeline: {len(timeline)} commits")
 
-    # Collect unique deps
     unique_gavs = set()
     for entry in timeline:
         for _mod, mod_data in entry.get("reachability", {}).items():
@@ -1665,6 +1681,11 @@ def main():
                 caller_gav = relation.get("depCallerGav")
                 if caller_gav:
                     unique_gavs.add(caller_gav)
+            for relation in mod_data.get("apiPathDeps", []):
+                for pd in relation.get("pathDepGavs", []):
+                    gav = pd.get("gav", "") if isinstance(pd, dict) else pd
+                    if gav:
+                        unique_gavs.add(gav)
 
     print(f"Unique dependency versions: {len(unique_gavs)}")
 

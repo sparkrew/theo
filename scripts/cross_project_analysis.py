@@ -1495,8 +1495,6 @@ th {{ background: var(--bg); font-weight: 600; position: sticky; top: 0; }}
 
 <div class="toc">
     <a href="#change-types">1. Change Types</a>
-    <a href="#big-changes">2. Big Change Reasons</a>
-    <a href="#volatile">3. Volatile Deps</a>
     <a href="#trends">4. API Trends</a>
     <a href="#high-deps">5. High-API Dep Trends</a>
     <a href="#change-prob">6. Change Probability</a>
@@ -1524,7 +1522,7 @@ th {{ background: var(--bg); font-weight: 600; position: sticky; top: 0; }}
     </div>
 </div>
 
-<div class="section" id="big-changes">
+<div class="section" id="big-changes" style="display:none">
     <h2>2. Top Reasons for Big Changes (top {bcr['topNPerProject']} per project)</h2>
     <p class="note">What type of dependency change most often causes the biggest
     sensitive API reachability swings? Per-type counts: a commit involving
@@ -1557,7 +1555,7 @@ th {{ background: var(--bg); font-weight: 600; position: sticky; top: 0; }}
     </table>
 </div>
 
-<div class="section" id="volatile">
+<div class="section" id="volatile" style="display:none">
     <h2>3. Most Volatile Dependencies Across Projects</h2>
     <p class="note">Dependencies with the most change events across all projects,
     ranked by how many projects they appear in.</p>

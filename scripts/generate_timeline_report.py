@@ -208,14 +208,23 @@ def _api_owner_gav(dep_key):
     return ":".join(parts[:3]) if len(parts) >= 3 else dep_key
 
 
-def enrich_with_dep_callers(timeline, history_dir):
-    """Add each reachable API's recorded last third-party caller GAV.
+def _resolve_path_dep_ga(ga, caller_gavs):
+    """Resolve a path dep GA to full GAVs, handling both formats."""
+    result = caller_gavs.get(ga, set())
+    if not result and ":" in ga:
+        dot_ga = ga.replace(":", ".", 1)
+        result = caller_gavs.get(dot_ga, set())
+    return result
 
-    Theo's existing reachable-detail.json keeps the fullPath endpoints, and
-    theo-package-map.json maps artifact GAs to resolved coordinates. No Java
-    report schema changes are required.
+
+def enrich_with_dep_callers(timeline, history_dir):
+    """Add each reachable API's dep-caller GAVs and full path dep GAVs.
+
+    Reads fullPath endpoints and pathDependencyGas from reachable-detail.json,
+    resolves GAs to full GAVs via theo-package-map.json.
     """
     enriched = 0
+    path_dep_count = 0
     for commit in timeline:
         commit_key = commit.get("sha8", "")
         for module, reach in commit.get("reachability", {}).items():
@@ -231,11 +240,11 @@ def enrich_with_dep_callers(timeline, history_dir):
                 continue
 
             relations = set()
+            path_dep_relations = {}
             for owner_gav, entries in reachable_detail.items():
                 owner = _api_owner_gav(owner_gav)
                 for entry in entries:
                     path = entry.get("fullPath") or []
-                    # The second path element is the recorded dep caller.
                     if len(path) < 2 or not isinstance(path[1], dict):
                         continue
                     caller_ga = path[1].get("artifactGa")
@@ -244,6 +253,16 @@ def enrich_with_dep_callers(timeline, history_dir):
                     for caller_gav in caller_gavs.get(caller_ga, ()):
                         relations.add((owner, entry.get("sensitiveApi", ""),
                                        caller_gav))
+                    path_dep_gas = entry.get("pathDependencyGas") or []
+                    if path_dep_gas:
+                        api = entry.get("sensitiveApi", "")
+                        key = (owner, api)
+                        if key not in path_dep_relations:
+                            path_dep_relations[key] = {}
+                        for pos, ga in enumerate(path_dep_gas, 1):
+                            for gav in _resolve_path_dep_ga(ga, caller_gavs):
+                                if gav not in path_dep_relations[key]:
+                                    path_dep_relations[key][gav] = pos
 
             if relations:
                 reach["apiDepCallers"] = [
@@ -252,9 +271,19 @@ def enrich_with_dep_callers(timeline, history_dir):
                     for owner, api, caller in sorted(relations)
                 ]
                 enriched += len(relations)
+            if path_dep_relations:
+                reach["apiPathDeps"] = [
+                    {"dep": owner, "sensitiveApi": api,
+                     "pathDepGavs": [{"gav": g, "pathPosition": p}
+                                     for g, p in sorted(gav_pos.items())]}
+                    for (owner, api), gav_pos in sorted(path_dep_relations.items())
+                ]
+                path_dep_count += len(path_dep_relations)
 
     if enriched:
         print(f"  Enriched {enriched} API path(s) with dep-caller GAVs")
+    if path_dep_count:
+        print(f"  Enriched {path_dep_count} API path(s) with full path dep GAVs")
 
 
 def all_modules(timeline):
