@@ -112,52 +112,42 @@ public class PackageStaticAnalyzer {
                         .collect(Collectors.toSet());
 
                 for (MethodSignature sensitiveMethod : reachableSensitive) {
-                    List<List<MethodSignature>> allPaths = findPaths(cg, entryPoint, sensitiveMethod);
+                    List<MethodSignature> path = findShortestPath(cg, entryPoint, sensitiveMethod);
+                    if (path == null) continue;
 
-                    for (List<MethodSignature> path : allPaths) {
-                        List<String> pathStrings = path.stream()
-                                .map(PackageStaticAnalyzer::formatMethodSignature)
-                                .collect(Collectors.toList());
+                    List<String> pathStrings = path.stream()
+                            .map(PackageStaticAnalyzer::formatMethodSignature)
+                            .collect(Collectors.toList());
 
-                        // Classify: find which dependencies (if any) sit along the path
-                        Set<String> intermediaryDependencies = new LinkedHashSet<>();
-                        boolean directAccess = true;
+                    Set<String> intermediaryDependencies = new LinkedHashSet<>();
+                    boolean directAccess = true;
 
-                        // Walk the path between the entry point and the sensitive API.
-                        // Any method that is NOT project code and NOT the sensitive API itself
-                        // means the access goes through a dependency.
-                        for (int i = 1; i < path.size() - 1; i++) {
-                            MethodSignature method = path.get(i);
-                            String methodPkg = method.getDeclClassType().getPackageName().getName();
-
-                            if (!isProjectMethod(methodPkg) && !isSensitiveAPI(method, sensitiveAPIIdentifiers)) {
-                                directAccess = false;
-                                // Look up which Maven dependency this method belongs to
-                                String dep = PackageMatcher.getDependencyName(methodPkg, packageMapPath);
-                                if (dep != null) {
-                                    intermediaryDependencies.add(dep);
-                                } else {
-                                    // Package not in the map
-                                    log.error("Dependency for package {} not found in package map. Path: {}",
-                                            methodPkg, pathStrings);
-                                }
+                    for (int i = 1; i < path.size() - 1; i++) {
+                        MethodSignature method = path.get(i);
+                        String methodPkg = method.getDeclClassType().getPackageName().getName();
+                        if (!isProjectMethod(methodPkg) && !isSensitiveAPI(method, sensitiveAPIIdentifiers)) {
+                            directAccess = false;
+                            String dep = PackageMatcher.getDependencyName(methodPkg, packageMapPath);
+                            if (dep != null) {
+                                intermediaryDependencies.add(dep);
+                            } else {
+                                log.error("Dependency for package {} not found in package map. Path: {}",
+                                        methodPkg, pathStrings);
                             }
                         }
-
-                        // Also check: if the path has only 2 nodes (entry → sensitive API),
-                        // it's a direct call by definition
-                        if (path.size() <= 2) {
-                            directAccess = true;
-                        }
-
-                        results.add(new SensitiveApiPath(
-                                entryPoint.toString(),
-                                formatMethodSignature(sensitiveMethod),
-                                directAccess ? "DIRECT" : "INDIRECT",
-                                new ArrayList<>(intermediaryDependencies),
-                                pathStrings
-                        ));
                     }
+
+                    if (path.size() <= 2) {
+                        directAccess = true;
+                    }
+
+                    results.add(new SensitiveApiPath(
+                            entryPoint.toString(),
+                            formatMethodSignature(sensitiveMethod),
+                            directAccess ? "DIRECT" : "INDIRECT",
+                            new ArrayList<>(intermediaryDependencies),
+                            pathStrings
+                    ));
                 }
             }
         } catch (Exception e) {
@@ -214,32 +204,33 @@ public class PackageStaticAnalyzer {
         return reachable;
     }
 
-    /**
-     * DFS to find paths from start to target in the call graph.
-     * Uses a visited set to avoid infinite loops in recursive call chains.
-     */
-    private static List<List<MethodSignature>> findPaths(CallGraph cg, MethodSignature start, MethodSignature target) {
-        List<List<MethodSignature>> results = new ArrayList<>();
-        Deque<List<MethodSignature>> stack = new ArrayDeque<>();
-        Set<MethodSignature> visited = new HashSet<>();
-        stack.push(List.of(start));
-
-        while (!stack.isEmpty()) {
-            List<MethodSignature> path = stack.pop();
-            MethodSignature last = path.get(path.size() - 1);
-            if (last.equals(target)) {
-                results.add(path);
-                continue;
-            }
-            if (!visited.add(last)) continue;
-            for (CallGraph.Call call : cg.callsFrom(last)) {
+    private static List<MethodSignature> findShortestPath(CallGraph cg, MethodSignature start, MethodSignature target) {
+        if (start.equals(target)) return List.of(start);
+        Map<MethodSignature, MethodSignature> parent = new HashMap<>();
+        Deque<MethodSignature> queue = new ArrayDeque<>();
+        parent.put(start, start);
+        queue.add(start);
+        while (!queue.isEmpty()) {
+            MethodSignature current = queue.poll();
+            for (CallGraph.Call call : cg.callsFrom(current)) {
                 MethodSignature next = call.getTargetMethodSignature();
-                List<MethodSignature> newPath = new ArrayList<>(path);
-                newPath.add(next);
-                stack.push(newPath);
+                if (parent.containsKey(next)) continue;
+                parent.put(next, current);
+                if (next.equals(target)) {
+                    List<MethodSignature> path = new ArrayList<>();
+                    MethodSignature node = target;
+                    while (!node.equals(start)) {
+                        path.add(node);
+                        node = parent.get(node);
+                    }
+                    path.add(start);
+                    Collections.reverse(path);
+                    return path;
+                }
+                queue.add(next);
             }
         }
-        return results;
+        return null;
     }
 
     /** Cleans up SootUp's internal naming ($ separators) into readable dot notation. */

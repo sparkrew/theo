@@ -78,12 +78,18 @@ public class PackageMatcher {
         return result;
     }
 
+    public static void reset() {
+        dependencyMap.clear();
+        loaded = false;
+    }
+
     private static void loadDependencyMap(Path packageMap) {
         try {
             if (packageMap == null || !Files.exists(packageMap)) {
                 log.warn("Package map file does not exist: {}", packageMap);
                 return;
             }
+            dependencyMap.clear();
             try (InputStream inputStream = Files.newInputStream(packageMap)) {
                 Map<String, List<String>> loadedMap = objectMapper.readValue(inputStream, new TypeReference<>() {});
                 dependencyMap.putAll(loadedMap);

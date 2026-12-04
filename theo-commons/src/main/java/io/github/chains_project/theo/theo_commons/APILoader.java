@@ -9,13 +9,14 @@ import java.io.InputStream;
 
 public class APILoader {
 
+    private static final ObjectMapper MAPPER = new ObjectMapper();
+
     public static <T> T loadFromClasspath(String resourceName, TypeReference<T> typeReference) {
-        ObjectMapper mapper = new ObjectMapper();
         try (InputStream inputStream = APILoader.class.getClassLoader().getResourceAsStream(resourceName)) {
             if (inputStream == null) {
                 throw new FileNotFoundException("Could not find " + resourceName + " in classpath.");
             }
-            return mapper.readValue(inputStream, typeReference);
+            return MAPPER.readValue(inputStream, typeReference);
         } catch (IOException e) {
             throw new RuntimeException("Failed to read " + resourceName, e);
         }

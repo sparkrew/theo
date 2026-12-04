@@ -171,20 +171,6 @@ public class CacheManager {
         }
     }
 
-    public Map<String, Set<String>> loadPackageMap(String groupId, String artifactId) {
-        Path path = projectDir(groupId, artifactId).resolve(PACKAGE_MAP_FILE);
-        if (!Files.exists(path)) {
-            return null;
-        }
-        try {
-            return mapper.readValue(path.toFile(),
-                    new TypeReference<Map<String, Set<String>>>() {});
-        } catch (IOException e) {
-            logger.warn("Failed to read package map at {}: {}", path, e.getMessage());
-            return null;
-        }
-    }
-
     // ---- path helpers ------------------------------------------------------
 
     private Path dependencyReportPath(CacheKey key) {

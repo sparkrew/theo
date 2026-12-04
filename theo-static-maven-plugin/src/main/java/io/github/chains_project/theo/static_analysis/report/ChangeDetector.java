@@ -30,6 +30,11 @@ public class ChangeDetector {
         Map<String, DependencyReport> previousByGa = indexByGroupArtifact(previous.getDependencyReports());
         Map<String, DependencyReport> currentByGa = indexByGroupArtifact(current.getDependencyReports());
 
+        Set<String> prevBoundaryKeys = buildBoundaryLookup(previous);
+        Set<String> currBoundaryKeys = buildBoundaryLookup(current);
+        Map<String, String> prevVersions = getVersionMap(previous);
+        Map<String, String> currVersions = getVersionMap(current);
+
         List<DependencyReport> added = new ArrayList<>();
         List<DependencyReport> removed = new ArrayList<>();
         List<ChangeSet.DependencyChange> modified = new ArrayList<>();
@@ -42,7 +47,8 @@ public class ChangeDetector {
             if (previousReport == null) {
                 added.add(currentReport);
             } else {
-                ChangeSet.DependencyChange change = compareApis(previousReport, currentReport, previous, current);
+                ChangeSet.DependencyChange change = compareApis(previousReport, currentReport,
+                        prevBoundaryKeys, currBoundaryKeys, prevVersions, currVersions);
                 if (change != null) {
                     modified.add(change);
                 }
@@ -76,8 +82,10 @@ public class ChangeDetector {
 
     private ChangeSet.DependencyChange compareApis(DependencyReport previousReport,
                                                     DependencyReport currentReport,
-                                                    AnalysisSummary previous,
-                                                    AnalysisSummary current) {
+                                                    Set<String> prevBoundaryKeys,
+                                                    Set<String> currBoundaryKeys,
+                                                    Map<String, String> prevVersions,
+                                                    Map<String, String> currVersions) {
         Set<String> previousApis = extractSensitiveApiNames(previousReport);
         Set<String> currentApis = extractSensitiveApiNames(currentReport);
 
@@ -99,7 +107,8 @@ public class ChangeDetector {
                 addedEntries.size(), removedEntries.size());
 
         List<AttributedChange> attributions = attributeChanges(
-                addedEntries, removedEntries, previousReport, currentReport, previous, current);
+                addedEntries, removedEntries, previousReport, currentReport,
+                prevBoundaryKeys, currBoundaryKeys, prevVersions, currVersions);
 
         return new ChangeSet.DependencyChange(
                 currentReport.getGroupId(),
@@ -117,18 +126,14 @@ public class ChangeDetector {
             List<SensitiveApiEntry> removedEntries,
             DependencyReport previousReport,
             DependencyReport currentReport,
-            AnalysisSummary previous,
-            AnalysisSummary current) {
+            Set<String> prevBoundaryKeys,
+            Set<String> currBoundaryKeys,
+            Map<String, String> prevVersions,
+            Map<String, String> currVersions) {
 
         List<AttributedChange> attributions = new ArrayList<>();
         String depGa = currentReport.getGroupId() + ":" + currentReport.getArtifactId();
         boolean depVersionChanged = !previousReport.getVersion().equals(currentReport.getVersion());
-
-        Set<String> prevBoundaryKeys = buildBoundaryLookup(previous);
-        Set<String> currBoundaryKeys = buildBoundaryLookup(current);
-
-        Map<String, String> prevVersions = getVersionMap(previous);
-        Map<String, String> currVersions = getVersionMap(current);
 
         for (SensitiveApiEntry entry : addedEntries) {
             ClassificationResult result = classifyChange(entry, depGa, depVersionChanged,

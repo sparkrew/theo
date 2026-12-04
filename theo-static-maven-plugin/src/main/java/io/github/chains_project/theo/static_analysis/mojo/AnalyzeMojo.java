@@ -3,6 +3,7 @@ package io.github.chains_project.theo.static_analysis.mojo;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.github.chains_project.theo.static_analysis.analysis.AnalysisOrchestrator;
+import io.github.chains_project.theo.theo_commons.PackageMatcher;
 import io.github.chains_project.theo.static_analysis.report.ChangeDetector;
 import io.github.chains_project.theo.static_analysis.analysis.ClientReachabilityAnalyzer;
 import io.github.chains_project.theo.static_analysis.analysis.DependencyAnalyzer;
@@ -145,6 +146,7 @@ public class AnalyzeMojo extends AbstractMojo {
         System.setProperty("org.slf4j.simpleLogger.log.sootup", "error");
 
         try {
+            PackageMatcher.reset();
             Path mapPath = ensurePackageMap();
             Map<String, Set<String>> packageMap = loadPackageMap(mapPath);
             List<AnalysisOrchestrator.DependencyInfo> depInfos = buildDependencyInfos(packageMap);

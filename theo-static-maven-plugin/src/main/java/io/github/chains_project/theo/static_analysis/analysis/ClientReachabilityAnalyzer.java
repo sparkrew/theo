@@ -23,6 +23,7 @@ import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /**
@@ -39,9 +40,10 @@ import java.util.stream.Collectors;
 public class ClientReachabilityAnalyzer {
 
     private static final Logger log = LoggerFactory.getLogger(ClientReachabilityAnalyzer.class);
+    private static final Pattern DOLLAR_DIGITS = Pattern.compile("\\$\\d+");
+    private static final Pattern DOLLAR_LETTER = Pattern.compile("\\$(?=[A-Za-z])");
 
     public ClientReachabilityAnalyzer() {
-        // No state needed; each analysis call is self-contained.
     }
 
     /**
@@ -52,31 +54,6 @@ public class ClientReachabilityAnalyzer {
      * @param packageNames   base package names of the client project (e.g. ["org.example.app"])
      * @param packageMapPath path to the JSON file mapping package names to Maven coordinates
      * @return a set of "depGav::className.methodName" strings for each reachable sensitive API
-     */
-    public Set<String> findReachableSensitiveApis(String pathToJar, List<String> packageNames, Path packageMapPath) {
-        return findReachableSensitiveApis(pathToJar, packageNames, packageMapPath, null);
-    }
-
-    public Set<String> findReachableSensitiveApis(String pathToJar, List<String> packageNames, Path packageMapPath, Path depsDir) {
-        FullReachabilityResult full = analyzeReachability(pathToJar, packageNames, packageMapPath, depsDir);
-        return full.reachableKeys;
-    }
-
-    /**
-     * Returns the full reachable sensitive API data grouped by dependency GAV.
-     * Each entry has the path, access type, and category info — enough to build
-     * the reachable report without running per-dependency analysis.
-     *
-     * @param depsDir directory containing dependency JARs for SootUp classpath
-     */
-    public Map<String, List<SensitiveApiEntry>> findReachableEntries(String pathToJar, List<String> packageNames, Path packageMapPath, Path depsDir) {
-        FullReachabilityResult full = analyzeReachability(pathToJar, packageNames, packageMapPath, depsDir);
-        return full.entriesByDep;
-    }
-
-    /**
-     * Returns the complete analysis result including boundary interactions.
-     * Use this when attribution data is needed alongside reachability.
      */
     public FullReachabilityResult analyzeReachabilityFull(String pathToJar, List<String> packageNames, Path packageMapPath, Path depsDir) {
         return analyzeReachability(pathToJar, packageNames, packageMapPath, depsDir);
@@ -112,6 +89,8 @@ public class ClientReachabilityAnalyzer {
         Set<String> seenPairs = new HashSet<>();
         List<BoundaryInteraction> boundaryInteractions = new ArrayList<>();
         Set<String> seenBoundaries = new HashSet<>();
+        Map<MethodSignature, String> fmtCache = new HashMap<>();
+        Map<String, String> gaCache = new HashMap<>();
 
         try {
             CallGraph cg = new RapidTypeAnalysisAlgorithm(view).initialize(new ArrayList<>(entryPoints));
@@ -127,9 +106,8 @@ public class ClientReachabilityAnalyzer {
                         .collect(Collectors.toSet());
 
                 for (MethodSignature sensitiveMethod : reachableSensitive) {
-                    List<List<MethodSignature>> allPaths = findPaths(cg, entryPoint, sensitiveMethod);
-
-                    for (List<MethodSignature> path : allPaths) {
+                    List<MethodSignature> path = findShortestPath(cg, entryPoint, sensitiveMethod);
+                    if (path != null) {
                         MethodSignature firstThirdParty = null;
                         int firstThirdPartyIndex = -1;
                         for (int i = 0; i < path.size(); i++) {
@@ -142,21 +120,18 @@ public class ClientReachabilityAnalyzer {
                         }
 
                         if (firstThirdParty != null) {
-                            String thirdPartyFormatted = formatMethodSignature(firstThirdParty);
+                            String thirdPartyFormatted = cachedFormat(firstThirdParty, fmtCache);
                             String pkgName = extractPackageName(thirdPartyFormatted, ignoredPrefixes);
                             String depGav = PackageMatcher.getDependencyName(pkgName, packageMapPath);
                             if (depGav != null) {
-                                String sensitiveApiName = formatMethodSignature(sensitiveMethod);
+                                String sensitiveApiName = cachedFormat(sensitiveMethod, fmtCache);
                                 reachableKeys.add(depGav + "::" + sensitiveApiName);
 
-                                // Direct: the dependency reaches the sensitive API through
-                                // its own code only. Indirect: the path goes through a
-                                // different dependency before reaching the sensitive API.
                                 boolean isDirect = true;
                                 for (int j = firstThirdPartyIndex + 1; j < path.size() - 1; j++) {
                                     MethodSignature intermediate = path.get(j);
-                                    String intermediatePkg = extractPackageName(
-                                            formatMethodSignature(intermediate), ignoredPrefixes);
+                                    String intermediateFmt = cachedFormat(intermediate, fmtCache);
+                                    String intermediatePkg = extractPackageName(intermediateFmt, ignoredPrefixes);
                                     if (intermediatePkg != null) {
                                         String intermediateGav = PackageMatcher.getDependencyName(
                                                 intermediatePkg, packageMapPath);
@@ -168,15 +143,13 @@ public class ClientReachabilityAnalyzer {
                                 }
                                 String accessType = isDirect ? "DIRECT" : "INDIRECT";
 
-                                // Keep only the client caller and the dep caller of the
-                                // sensitive API, deduplicated across all paths.
                                 String clientCaller = firstThirdPartyIndex > 0
-                                        ? formatMethodSignature(path.get(firstThirdPartyIndex - 1))
-                                        : formatMethodSignature(entryPoint);
+                                        ? cachedFormat(path.get(firstThirdPartyIndex - 1), fmtCache)
+                                        : cachedFormat(entryPoint, fmtCache);
                                 String depCaller = thirdPartyFormatted;
                                 for (int k = path.size() - 2; k >= firstThirdPartyIndex; k--) {
                                     if (isThirdPartyMethod(path.get(k), ignoredPrefixes)) {
-                                        depCaller = formatMethodSignature(path.get(k));
+                                        depCaller = cachedFormat(path.get(k), fmtCache);
                                         break;
                                     }
                                 }
@@ -186,47 +159,39 @@ public class ClientReachabilityAnalyzer {
                                     continue;
                                 }
 
-                                String clientGa = resolveArtifactGa(clientCaller, ignoredPrefixes, packageMapPath);
-                                String depCallerGa = resolveArtifactGa(depCaller, ignoredPrefixes, packageMapPath);
+                                String clientGa = cachedResolveGa(clientCaller, ignoredPrefixes, packageMapPath, gaCache);
+                                String depCallerGa = cachedResolveGa(depCaller, ignoredPrefixes, packageMapPath, gaCache);
                                 List<PathMethod> fullPath = List.of(
                                         new PathMethod(clientCaller, clientGa),
                                         new PathMethod(depCaller, depCallerGa)
                                 );
 
                                 List<String> pathDepGas = new ArrayList<>();
-                                String entryDepGa = resolveArtifactGa(thirdPartyFormatted, ignoredPrefixes, packageMapPath);
+                                String entryDepGa = cachedResolveGa(thirdPartyFormatted, ignoredPrefixes, packageMapPath, gaCache);
                                 if (entryDepGa != null) {
                                     pathDepGas.add(entryDepGa);
                                 }
+                                Set<String> conflicting = new LinkedHashSet<>();
                                 for (int m = firstThirdPartyIndex + 1; m < path.size() - 1; m++) {
                                     MethodSignature mid = path.get(m);
                                     if (isThirdPartyMethod(mid, ignoredPrefixes)) {
-                                        String midGa = resolveArtifactGa(
-                                                formatMethodSignature(mid), ignoredPrefixes, packageMapPath);
+                                        String midFmt = cachedFormat(mid, fmtCache);
+                                        String midGa = cachedResolveGa(midFmt, ignoredPrefixes, packageMapPath, gaCache);
                                         if (midGa != null && !pathDepGas.contains(midGa)) {
                                             pathDepGas.add(midGa);
                                         }
-                                    }
-                                }
-                                int callDepth = path.size();
-
-                                Set<String> conflicting = new LinkedHashSet<>();
-                                Set<String> pathDepGaSet = new HashSet<>(pathDepGas);
-                                for (int m = firstThirdPartyIndex; m < path.size() - 1; m++) {
-                                    MethodSignature mid = path.get(m);
-                                    if (isThirdPartyMethod(mid, ignoredPrefixes)) {
-                                        String midPkg = extractPackageName(
-                                                formatMethodSignature(mid), ignoredPrefixes);
+                                        String midPkg = extractPackageName(midFmt, ignoredPrefixes);
                                         if (midPkg != null) {
                                             for (String altGa : PackageMatcher.getAllDependencyGas(
                                                     midPkg, packageMapPath)) {
-                                                if (!pathDepGaSet.contains(altGa)) {
+                                                if (!altGa.equals(midGa) && !pathDepGas.contains(altGa)) {
                                                     conflicting.add(altGa);
                                                 }
                                             }
                                         }
                                     }
                                 }
+                                int callDepth = path.size();
 
                                 String[] catInfo = categoryLookup.get(stripParams(sensitiveApiName));
                                 String category = catInfo != null ? catInfo[0] : null;
@@ -347,35 +312,36 @@ public class ClientReachabilityAnalyzer {
     }
 
     /**
-     * Depth-first search for all paths from {@code start} to {@code target} in the call graph.
-     * Uses a visited set to avoid cycles.
+     * BFS from {@code start} to {@code target}, returning the shortest path.
+     * Returns null if no path exists.
      */
-    private List<List<MethodSignature>> findPaths(CallGraph cg, MethodSignature start, MethodSignature target) {
-        List<List<MethodSignature>> results = new ArrayList<>();
-        Deque<List<MethodSignature>> stack = new ArrayDeque<>();
-        Set<MethodSignature> visited = new HashSet<>();
-        stack.push(List.of(start));
-
-        while (!stack.isEmpty()) {
-            List<MethodSignature> path = stack.pop();
-            MethodSignature last = path.get(path.size() - 1);
-
-            if (last.equals(target)) {
-                results.add(path);
-                continue;
-            }
-            if (!visited.add(last)) {
-                continue;
-            }
-
-            for (CallGraph.Call call : cg.callsFrom(last)) {
+    private List<MethodSignature> findShortestPath(CallGraph cg, MethodSignature start, MethodSignature target) {
+        if (start.equals(target)) return List.of(start);
+        Map<MethodSignature, MethodSignature> parent = new HashMap<>();
+        Deque<MethodSignature> queue = new ArrayDeque<>();
+        parent.put(start, start);
+        queue.add(start);
+        while (!queue.isEmpty()) {
+            MethodSignature current = queue.poll();
+            for (CallGraph.Call call : cg.callsFrom(current)) {
                 MethodSignature next = call.getTargetMethodSignature();
-                List<MethodSignature> newPath = new ArrayList<>(path);
-                newPath.add(next);
-                stack.push(newPath);
+                if (parent.containsKey(next)) continue;
+                parent.put(next, current);
+                if (next.equals(target)) {
+                    List<MethodSignature> path = new ArrayList<>();
+                    MethodSignature node = target;
+                    while (!node.equals(start)) {
+                        path.add(node);
+                        node = parent.get(node);
+                    }
+                    path.add(start);
+                    Collections.reverse(path);
+                    return path;
+                }
+                queue.add(next);
             }
         }
-        return results;
+        return null;
     }
 
     /**
@@ -408,6 +374,16 @@ public class ClientReachabilityAnalyzer {
      * Produces a "className.methodName(paramType1,paramType2)" string for a method
      * signature, with inner-class separators cleaned up and full parameter types.
      */
+    private String cachedFormat(MethodSignature method, Map<MethodSignature, String> cache) {
+        return cache.computeIfAbsent(method, this::formatMethodSignature);
+    }
+
+    private String cachedResolveGa(String formatted, Set<String> ignoredPrefixes,
+                                    Path packageMapPath, Map<String, String> cache) {
+        return cache.computeIfAbsent(formatted,
+                f -> resolveArtifactGa(f, ignoredPrefixes, packageMapPath));
+    }
+
     private String formatMethodSignature(MethodSignature method) {
         String className = formatName(method.getDeclClassType().getFullyQualifiedName());
         String methodName = formatName(method.getName());
@@ -422,10 +398,8 @@ public class ClientReachabilityAnalyzer {
      * "$1234" (anonymous class indices) are removed; "$Foo" becomes ".Foo".
      */
     private String formatName(String name) {
-        // Strip dollar-digit suffixes (anonymous/synthetic classes like $1, $23).
-        name = name.replaceAll("\\$\\d+", "");
-        // Turn dollar-letter boundaries into dots (inner classes like Outer$Inner -> Outer.Inner).
-        name = name.replaceAll("\\$(?=[A-Za-z])", ".");
+        name = DOLLAR_DIGITS.matcher(name).replaceAll("");
+        name = DOLLAR_LETTER.matcher(name).replaceAll(".");
         return name;
     }
 
