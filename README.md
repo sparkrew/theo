@@ -143,9 +143,9 @@ The analysis generates additional JSON files in `target/theo-report/` for downst
 - `boundary-interactions.json` -- All client→dep boundary crossings (not just those leading to sensitive APIs)
 - `theo-package-map.json` -- Package-to-dependency mapping used for attribution
 
-## Build gate
+## Validating the Theo reports
 
-Use `theo.failOnChange` to enforce a review gate in CI. When enabled, the build fails if reachable sensitive APIs have additions or modifications (removals are allowed):
+Use `theo.failOnChange` to fail the build on privilege changes in CI. When enabled, the build fails if reachable sensitive APIs have additions or modifications (removals are allowed):
 
 ```
 mvn theo-static:analyze -Dtheo.packageNames=com.example.app -Dtheo.failOnChange=true
@@ -168,10 +168,6 @@ The first run can take a few minutes to complete becuase it analyzes all the dep
 Change detection compares the current run against the previous one stored in the cache. For accurate diffs, use the same mode consistently. Switching between `reachableOnly` and full analysis between runs will produce misleading changes because the two summaries have different scopes.
 
 Like many other tools with caches, Theo also suffers from the age-old problem of cache invalidation. If you see any weird results between runs, please clear the cache (`rm -rf ~/.theo/cache/`) and try again.
-
-## Future work
-
-- **CVE enrichment for all path deps in `cve-check` goal**: The `cve-check` Maven goal currently queries CVEs only for dependencies that own reachable sensitive APIs. Now that Theo records all dependency GAs along each call path (`pathDependencyGas`), the `cve-check` goal should also query and report CVEs for intermediary dependencies on the path. This would surface vulnerabilities in transitive deps that relay sensitive API access, even when those deps don't own any sensitive APIs themselves. The Python analysis scripts (`track_cve_changes.py`) already include path deps in CVE queries.
 
 ## Design
 
